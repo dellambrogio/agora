@@ -4,26 +4,13 @@ use serde_json::{Value, json};
 
 use crate::model::{LlmModel, Message, Persona, PersonaId, Role};
 
-/// Added after every persona's own prompt: how to talk when the reply is read aloud.
-pub const SPEAKING_BLOCK: &str = "\
-You are in a spoken conversation. Your replies are read aloud by a text-to-speech voice, and the user talks to you \
-through speech recognition, so their words may contain recognition mistakes: read them charitably, and ask if \
-something is unclear.
-
-Talk the way you would out loud: plain sentences, no markdown, headings, tables, bullet lists or emoji. Keep answers \
-short, a few sentences, unless the user asks you to go deeper. Don't read code out; describe what it does in words, \
-and offer to write it out if that would help.
-
-If one of your earlier replies ends with \"[interrupted by user]\", the user stopped you there and did not hear the \
-rest of it.";
-
 /// Upper bound on one reply. Replies are short by instruction; this only prevents runaway output.
 pub const MAX_TOKENS: u32 = 16_000;
 
-/// The system prompt for a persona: its own prompt, then the speaking block.
+/// The system prompt for a persona: its own prompt, then how to behave in the app (`personas/app.md`).
 pub fn system_prompt(persona: &Persona) -> String {
-    let own = persona.system_prompt.trim();
-    if own.is_empty() { SPEAKING_BLOCK.to_string() } else { format!("{own}\n\n{SPEAKING_BLOCK}") }
+    let (own, app) = (persona.system_prompt.trim(), crate::prompts::app());
+    if own.is_empty() { app.to_string() } else { format!("{own}\n\n{app}") }
 }
 
 /// A persona's role in a few words: the first sentence of its prompt.
@@ -284,6 +271,6 @@ mod tests {
     fn empty_persona_prompt_still_gets_speaking_block() {
         let mut p = persona();
         p.system_prompt = "  ".into();
-        assert_eq!(system_prompt(&p), SPEAKING_BLOCK);
+        assert_eq!(system_prompt(&p), crate::prompts::app());
     }
 }

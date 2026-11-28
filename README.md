@@ -13,6 +13,11 @@ API key.
 
 - Personas with a name, system prompt, voice (28 English Kokoro voices), Claude model (Sonnet 5.5 or Opus 5.5) and
   topic words that help speech recognition.
+- A persona gallery with 12 ready-made personas (ML expert, mobile developer, software architect, therapist, product
+  manager, security reviewer, language tutor, devil's advocate, interviewer, writing coach, startup advisor,
+  science explainer): listen to each voice, add with one click, then edit as your own. Each is a
+  `persona.md` in [`personas/`](personas/); what every persona is told about the app (a spoken conversation) is in
+  [`personas/app.md`](personas/app.md).
 - A call-style window: tiles for the persona and you (a ring shows who is talking), a call bar (hold to talk,
   mute, transcript, end call) and the transcript with a text field on the right.
 - Group calls with up to four personas: name someone ("Architect, …", "both of you") and they answer; otherwise

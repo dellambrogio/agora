@@ -3,7 +3,7 @@
 mod kokoro;
 mod piper;
 
-pub use kokoro::{KokoroTts, kokoro_voices};
+pub use kokoro::{KokoroTts, kokoro_speaker, kokoro_voices};
 pub use piper::PiperTts;
 
 #[derive(Debug, thiserror::Error)]

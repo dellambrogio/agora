@@ -9,7 +9,7 @@ use gtk::{gdk, glib};
 
 use crate::app::Core;
 use crate::call_view::CallView;
-use crate::{persona_editor, preferences};
+use crate::{gallery_view, persona_editor, preferences};
 
 pub struct Window {
     pub window: adw::ApplicationWindow,
@@ -62,10 +62,12 @@ impl Window {
         // Calls drawer.
         let list = gtk::ListBox::builder().css_classes(["navigation-sidebar"]).build();
         let new_button = gtk::Button::builder().icon_name("list-add-symbolic").tooltip_text("New call").build();
+        let gallery_button = gtk::Button::builder().icon_name("view-grid-symbolic").tooltip_text("Persona gallery").build();
         let prefs_button = gtk::Button::builder().icon_name("emblem-system-symbolic").tooltip_text("Preferences").build();
         let side_header = adw::HeaderBar::builder().show_end_title_buttons(false).build();
         side_header.set_title_widget(Some(&adw::WindowTitle::new("Calls", "")));
         side_header.pack_start(&new_button);
+        side_header.pack_start(&gallery_button);
         side_header.pack_end(&prefs_button);
         let side_view = adw::ToolbarView::new();
         side_view.add_top_bar(&side_header);
@@ -103,6 +105,12 @@ impl Window {
         w.show_empty();
         w.refresh_list();
         w.connect(&new_button, &prefs_button);
+        let me = Rc::downgrade(&w);
+        gallery_button.connect_clicked(move |_| {
+            if let Some(w) = me.upgrade() {
+                w.show_gallery();
+            }
+        });
         w
     }
 
@@ -236,17 +244,31 @@ impl Window {
                 w.new_call();
             }
         });
+        let gallery = gtk::Button::builder().label("Persona gallery").halign(gtk::Align::Center).css_classes(["pill"]).build();
+        let me = Rc::downgrade(self);
+        gallery.connect_clicked(move |_| {
+            if let Some(w) = me.upgrade() {
+                w.show_gallery();
+            }
+        });
+        let buttons = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).halign(gtk::Align::Center).build();
+        buttons.append(&button);
+        buttons.append(&gallery);
         let status = adw::StatusPage::builder()
             .icon_name("call-start-symbolic")
             .title("Call an expert")
-            .description("Start a new call with a persona, or rejoin one from the list.")
-            .child(&button)
+            .description("Start a new call with a persona, or rejoin one from the list. Ready-made personas are in the gallery.")
+            .child(&buttons)
             .build();
         self.content_view.set_content(Some(&status));
         self.title.set_title("Agora");
         self.title.set_subtitle("");
         self.menu_button.set_sensitive(false);
         self.drawer.set_show_sidebar(true);
+    }
+
+    fn show_gallery(self: &Rc<Self>) {
+        gallery_view::show(&self.window, self.core.clone(), || {});
     }
 
     fn new_call(self: &Rc<Self>) {

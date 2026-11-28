@@ -2,6 +2,7 @@
 
 mod app;
 mod call_view;
+mod gallery_view;
 mod persona_editor;
 mod preferences;
 mod window;

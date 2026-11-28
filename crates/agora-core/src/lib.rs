@@ -4,11 +4,13 @@ pub mod address;
 pub mod assets;
 pub mod audio;
 pub mod factory;
+pub mod gallery;
 #[cfg(any(test, feature = "fakes"))]
 pub mod fakes;
 pub mod llm;
 pub mod model;
 pub mod pronounce;
+pub mod prompts;
 pub mod secrets;
 pub mod session;
 pub mod settings;

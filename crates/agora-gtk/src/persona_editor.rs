@@ -34,7 +34,7 @@ fn picker(
 ) {
     let dialog = adw::Dialog::builder().title(title).content_width(460).content_height(560).build();
     let list = gtk::ListBox::builder().css_classes(["boxed-list"]).selection_mode(gtk::SelectionMode::None).build();
-    let new_button = gtk::Button::builder().label("New persona…").css_classes(["pill"]).halign(gtk::Align::Center).build();
+    let new_button = gtk::Button::builder().label("New persona…").css_classes(["pill"]).build();
     let hint = gtk::Label::builder()
         .label(if max > 1 { "Pick one persona, or up to four for a group call." } else { "Pick who joins the call." })
         .css_classes(["dim-label"])
@@ -42,7 +42,11 @@ fn picker(
     let body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(18).margin_top(12).margin_bottom(24).margin_start(18).margin_end(18).build();
     body.append(&hint);
     body.append(&list);
-    body.append(&new_button);
+    let gallery_button = gtk::Button::builder().label("Browse gallery…").css_classes(["pill"]).build();
+    let buttons = gtk::Box::builder().spacing(12).halign(gtk::Align::Center).build();
+    buttons.append(&gallery_button);
+    buttons.append(&new_button);
+    body.append(&buttons);
     let start = gtk::Button::builder().label(action).css_classes(["suggested-action"]).sensitive(false).build();
     let header = adw::HeaderBar::new();
     header.pack_end(&start);
@@ -64,7 +68,7 @@ fn picker(
             picked.borrow_mut().retain(|id| personas.iter().any(|p| p.id == *id));
             start.set_sensitive(!picked.borrow().is_empty());
             if personas.is_empty() {
-                list.append(&adw::ActionRow::builder().title("No personas to pick").subtitle("Create one: e.g. an ML expert.").build());
+                list.append(&adw::ActionRow::builder().title("No personas to pick").subtitle("Add ready-made ones from the gallery, or create your own.").build());
             }
             let mut leader: Option<gtk::CheckButton> = None;
             for p in personas {
@@ -124,6 +128,11 @@ fn picker(
             dlg.close();
             on_chosen(ids);
         }
+    });
+    let (parent2, core2, fill2) = (parent.clone(), core.clone(), fill.clone());
+    gallery_button.connect_clicked(move |_| {
+        let fill = fill2.clone();
+        crate::gallery_view::show(&parent2, core2.clone(), move || fill());
     });
     let (parent2, core2, fill2) = (parent.clone(), core.clone(), fill.clone());
     new_button.connect_clicked(move |_| {
@@ -291,31 +300,35 @@ fn finish(
     preview.connect_clicked(move |b| {
         let draft = d();
         let who = if draft.name.is_empty() { "your new persona".to_string() } else { draft.name.clone() };
-        let text = format!("Hi, I'm {who}. What would you like to talk about?");
-        let (engines, out) = (c.engines.clone(), c.audio_out.clone());
-        let overrides = Settings::load(&c.store()).map(|s| s.pronunciations).unwrap_or_default();
-        b.set_sensitive(false);
-        let b = b.clone();
-        let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
-        c.rt.spawn_blocking(move || {
-            use agora_core::audio::AudioOut;
-            use agora_core::factory::SpeechEngines;
-            let result = (|| {
-                let tts = engines.tts(&draft.voice).map_err(|e| e.to_string())?;
-                let spoken = engines.pronouncer(&draft.voice, &overrides).map_err(|e| e.to_string())?.speakable(&text);
-                let speech = tts.synthesize(&spoken.text, draft.voice.speaker).map_err(|e| e.to_string())?;
-                out.play(speech, Box::new(|_| {})).map_err(|e| e.to_string())
-            })();
-            let _ = tx.send_blocking(result);
-        });
-        glib::spawn_future_local(async move {
-            if let Ok(Err(e)) = rx.recv().await {
-                eprintln!("voice preview: {e}");
-                b.set_tooltip_text(Some(&e));
-            }
-            b.set_sensitive(true);
-        });
+        play_sample(&c, draft.voice, format!("Hi, I'm {who}. What would you like to talk about?"), b);
     });
 
     dialog.present(Some(parent));
+}
+
+/// Says `text` in `voice`; `button` is disabled while the sample is being prepared.
+pub fn play_sample(core: &Rc<Core>, voice: VoiceRef, text: String, button: &gtk::Button) {
+    let (engines, out) = (core.engines.clone(), core.audio_out.clone());
+    let overrides = Settings::load(&core.store()).map(|s| s.pronunciations).unwrap_or_default();
+    button.set_sensitive(false);
+    let b = button.clone();
+    let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
+    core.rt.spawn_blocking(move || {
+        use agora_core::audio::AudioOut;
+        use agora_core::factory::SpeechEngines;
+        let result = (|| {
+            let tts = engines.tts(&voice).map_err(|e| e.to_string())?;
+            let spoken = engines.pronouncer(&voice, &overrides).map_err(|e| e.to_string())?.speakable(&text);
+            let speech = tts.synthesize(&spoken.text, voice.speaker).map_err(|e| e.to_string())?;
+            out.play(speech, Box::new(|_| {})).map_err(|e| e.to_string())
+        })();
+        let _ = tx.send_blocking(result);
+    });
+    glib::spawn_future_local(async move {
+        if let Ok(Err(e)) = rx.recv().await {
+            eprintln!("voice sample: {e}");
+            b.set_tooltip_text(Some(&e));
+        }
+        b.set_sensitive(true);
+    });
 }

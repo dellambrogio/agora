@@ -17,6 +17,11 @@ const ENGLISH_VOICES: [&str; 28] = [
     "bm_lewis",
 ];
 
+/// The speaker number of a Kokoro English voice id such as "af_heart".
+pub fn kokoro_speaker(id: &str) -> Option<i32> {
+    ENGLISH_VOICES.iter().position(|v| *v == id).map(|i| i as i32)
+}
+
 /// The English voices, with readable names ("Heart, American female").
 pub fn kokoro_voices() -> Vec<Voice> {
     ENGLISH_VOICES
