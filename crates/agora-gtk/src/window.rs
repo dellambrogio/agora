@@ -1,4 +1,4 @@
-//! Main window: conversations on the left, the open conversation on the right.
+//! Main window: a "Calls" drawer on the left (hidden during a call) and the call in the middle.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -8,30 +8,49 @@ use agora_core::model::ConversationId;
 use gtk::{gdk, glib};
 
 use crate::app::Core;
-use crate::conversation_view::ConversationView;
+use crate::call_view::CallView;
 use crate::{persona_editor, preferences};
 
 pub struct Window {
     pub window: adw::ApplicationWindow,
     core: Rc<Core>,
     list: gtk::ListBox,
-    content_page: adw::NavigationPage,
+    drawer: adw::OverlaySplitView,
     content_view: adw::ToolbarView,
-    split: adw::NavigationSplitView,
-    mute: gtk::ToggleButton,
+    title: adw::WindowTitle,
     menu_button: gtk::MenuButton,
-    current: RefCell<Option<(ConversationId, Rc<ConversationView>)>>,
+    current: RefCell<Option<(ConversationId, Rc<CallView>)>>,
     /// Conversation ids in list order.
     ids: RefCell<Vec<ConversationId>>,
 }
 
 const CSS: &str = "
-.bubble { border-radius: 14px; padding: 8px 12px; }
-.bubble.me { background: alpha(@accent_bg_color, 0.18); }
-.bubble.them { background: alpha(@window_fg_color, 0.07); }
+.stage { background: alpha(@window_fg_color, 0.03); }
+.tile {
+  background: @card_bg_color;
+  border-radius: 24px;
+  padding: 36px 48px;
+  min-width: 240px;
+  box-shadow: 0 1px 3px alpha(black, 0.2);
+  transition: box-shadow 200ms;
+}
+@keyframes ring {
+  from { box-shadow: 0 0 0 3px alpha(@accent_color, 0.9), 0 0 0 3px alpha(@accent_color, 0.4); }
+  to   { box-shadow: 0 0 0 3px alpha(@accent_color, 0.9), 0 0 0 14px alpha(@accent_color, 0.0); }
+}
+@keyframes ring-green {
+  from { box-shadow: 0 0 0 3px alpha(@success_color, 0.9), 0 0 0 3px alpha(@success_color, 0.4); }
+  to   { box-shadow: 0 0 0 3px alpha(@success_color, 0.9), 0 0 0 14px alpha(@success_color, 0.0); }
+}
+.tile.speaking { animation: ring 900ms ease-out infinite; }
+.tile.listening { animation: ring-green 900ms ease-out infinite; }
+.tile.thinking { box-shadow: 0 0 0 2px alpha(@window_fg_color, 0.3); }
+.callbar button { min-height: 56px; padding-top: 0; padding-bottom: 0; }
+.callbar .talk { padding-left: 28px; padding-right: 28px; }
+.callbar .callbutton { min-width: 56px; padding-left: 0; padding-right: 0; border-radius: 9999px; }
+.callbar .callbutton.destructive-action { background: @destructive_bg_color; color: white; }
 .transcript { background: none; }
-.transcript row { padding: 6px 12px; }
-.talk { min-height: 44px; padding-left: 24px; padding-right: 24px; }
+.transcript row { padding: 8px 14px; }
 ";
 
 impl Window {
@@ -40,43 +59,43 @@ impl Window {
         css.load_from_string(CSS);
         gtk::style_context_add_provider_for_display(&gdk::Display::default().unwrap(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
 
-        // Sidebar.
+        // Calls drawer.
         let list = gtk::ListBox::builder().css_classes(["navigation-sidebar"]).build();
-        let new_button = gtk::Button::builder().icon_name("list-add-symbolic").tooltip_text("New conversation").build();
+        let new_button = gtk::Button::builder().icon_name("list-add-symbolic").tooltip_text("New call").build();
         let prefs_button = gtk::Button::builder().icon_name("emblem-system-symbolic").tooltip_text("Preferences").build();
-        let side_header = adw::HeaderBar::new();
+        let side_header = adw::HeaderBar::builder().show_end_title_buttons(false).build();
+        side_header.set_title_widget(Some(&adw::WindowTitle::new("Calls", "")));
         side_header.pack_start(&new_button);
         side_header.pack_end(&prefs_button);
         let side_view = adw::ToolbarView::new();
         side_view.add_top_bar(&side_header);
         side_view.set_content(Some(&gtk::ScrolledWindow::builder().child(&list).vexpand(true).build()));
-        let side_page = adw::NavigationPage::new(&side_view, "Agora");
 
         // Content.
-        let mute = gtk::ToggleButton::builder().icon_name("audio-volume-high-symbolic").tooltip_text("Mute the voice (text only)").build();
+        let calls_toggle = gtk::ToggleButton::builder().icon_name("sidebar-show-symbolic").tooltip_text("Calls").active(true).build();
         let menu = gtk::gio::Menu::new();
         menu.append(Some("Rename…"), Some("win.rename"));
         menu.append(Some("Delete"), Some("win.delete"));
         let menu_button = gtk::MenuButton::builder().icon_name("view-more-symbolic").menu_model(&menu).tooltip_text("Conversation").build();
+        let title = adw::WindowTitle::new("Agora", "");
         let content_header = adw::HeaderBar::new();
+        content_header.set_title_widget(Some(&title));
+        content_header.pack_start(&calls_toggle);
         content_header.pack_end(&menu_button);
-        content_header.pack_end(&mute);
         let content_view = adw::ToolbarView::new();
         content_view.add_top_bar(&content_header);
-        let content_page = adw::NavigationPage::new(&content_view, "Agora");
 
-        let split = adw::NavigationSplitView::builder().sidebar(&side_page).content(&content_page).build();
-        split.set_min_sidebar_width(240.0);
-        let window = adw::ApplicationWindow::builder().application(app).title("Agora").default_width(1100).default_height(760).content(&split).build();
+        let drawer = adw::OverlaySplitView::builder().sidebar(&side_view).content(&content_view).min_sidebar_width(240.0).max_sidebar_width(300.0).build();
+        calls_toggle.bind_property("active", &drawer, "show-sidebar").bidirectional().sync_create().build();
+        let window = adw::ApplicationWindow::builder().application(app).title("Agora").default_width(1200).default_height(760).content(&drawer).build();
 
         let w = Rc::new(Self {
             window,
             core,
             list,
-            content_page,
+            drawer,
             content_view,
-            split,
-            mute,
+            title,
             menu_button,
             current: RefCell::new(None),
             ids: RefCell::new(Vec::new()),
@@ -91,7 +110,7 @@ impl Window {
         let me = Rc::downgrade(self);
         new_button.connect_clicked(move |_| {
             if let Some(w) = me.upgrade() {
-                w.new_conversation();
+                w.new_call();
             }
         });
         let me = Rc::downgrade(self);
@@ -107,16 +126,6 @@ impl Window {
                 if let Some(id) = id {
                     w.open(id);
                 }
-            }
-        });
-        let me = Rc::downgrade(self);
-        self.mute.connect_toggled(move |b| {
-            b.set_icon_name(if b.is_active() { "audio-volume-muted-symbolic" } else { "audio-volume-high-symbolic" });
-            if let Some(w) = me.upgrade()
-                && let Some((_, v)) = w.current.borrow().as_ref()
-                && v.muted() != b.is_active()
-            {
-                v.set_muted(b.is_active());
             }
         });
 
@@ -184,8 +193,7 @@ impl Window {
 
     /// Whether keyboard focus is in a text field.
     fn typing(&self) -> bool {
-        gtk::prelude::GtkWindowExt::focus(&self.window)
-            .is_some_and(|f| f.is::<gtk::Text>() || f.is::<gtk::TextView>() || f.is::<gtk::Editable>())
+        GtkWindowExt::focus(&self.window).is_some_and(|f| f.is::<gtk::Text>() || f.is::<gtk::TextView>() || f.is::<gtk::Editable>())
     }
 
     pub fn refresh_list(&self) {
@@ -205,45 +213,49 @@ impl Window {
         *self.ids.borrow_mut() = convs.iter().map(|c| c.id).collect();
         for (c, name) in convs.iter().zip(names) {
             let title = if c.title.is_empty() { "New conversation" } else { c.title.as_str() };
-            let row = adw::ActionRow::builder().title(glib::markup_escape_text(title)).subtitle(glib::markup_escape_text(&name)).activatable(true).build();
+            let row = adw::ActionRow::builder()
+                .title(glib::markup_escape_text(&name))
+                .subtitle(glib::markup_escape_text(title))
+                .activatable(true)
+                .build();
+            row.add_prefix(&adw::Avatar::builder().text(&name).show_initials(true).size(32).build());
             self.list.append(&row);
             if Some(c.id) == current {
                 self.list.select_row(Some(&row));
-                self.content_page.set_title(title);
+                self.title.set_title(&name);
+                self.title.set_subtitle(title);
             }
         }
     }
 
     fn show_empty(self: &Rc<Self>) {
-        let button = gtk::Button::builder().label("New conversation").halign(gtk::Align::Center).css_classes(["pill", "suggested-action"]).build();
+        let button = gtk::Button::builder().label("New call").halign(gtk::Align::Center).css_classes(["pill", "suggested-action"]).build();
         let me = Rc::downgrade(self);
         button.connect_clicked(move |_| {
             if let Some(w) = me.upgrade() {
-                w.new_conversation();
+                w.new_call();
             }
         });
         let status = adw::StatusPage::builder()
-            .icon_name("audio-input-microphone-symbolic")
-            .title("Talk with an expert")
-            .description("Pick a persona and hold the talk button (or Space) to speak.")
+            .icon_name("call-start-symbolic")
+            .title("Call an expert")
+            .description("Start a new call with a persona, or rejoin one from the list.")
             .child(&button)
             .build();
         self.content_view.set_content(Some(&status));
-        self.content_page.set_title("Agora");
-        self.mute.set_sensitive(false);
+        self.title.set_title("Agora");
+        self.title.set_subtitle("");
         self.menu_button.set_sensitive(false);
+        self.drawer.set_show_sidebar(true);
     }
 
-    fn new_conversation(self: &Rc<Self>) {
+    fn new_call(self: &Rc<Self>) {
         let me = Rc::downgrade(self);
         persona_editor::choose(&self.window, self.core.clone(), move |persona| {
             let Some(w) = me.upgrade() else { return };
             let created = w.core.store().create_conversation(&[persona]);
             match created {
-                Ok(c) => {
-                    w.open(c.id);
-                    w.refresh_list();
-                }
+                Ok(c) => w.open(c.id),
                 Err(e) => eprintln!("could not create a conversation: {e}"),
             }
         });
@@ -251,28 +263,41 @@ impl Window {
 
     pub fn open(self: &Rc<Self>, id: ConversationId) {
         if self.current.borrow().as_ref().is_some_and(|(cur, _)| *cur == id) {
-            self.split.set_show_content(true);
+            self.drawer.set_show_sidebar(false);
             return;
         }
         // Dropping the previous view ends its session (a reply in progress is cut off, keeping what was heard).
         self.current.borrow_mut().take();
-        let me = Rc::downgrade(self);
-        let view = ConversationView::new(self.core.clone(), id, move || {
-            if let Some(w) = me.upgrade() {
-                w.refresh_list();
-            }
-        });
+        let (me, me2) = (Rc::downgrade(self), Rc::downgrade(self));
+        let view = CallView::new(
+            self.core.clone(),
+            id,
+            move || {
+                if let Some(w) = me.upgrade() {
+                    w.refresh_list();
+                }
+            },
+            move || {
+                if let Some(w) = me2.upgrade() {
+                    w.end_call();
+                }
+            },
+        );
         self.content_view.set_content(Some(&view.root));
-        self.mute.set_sensitive(true);
         self.menu_button.set_sensitive(true);
-        let muted = view.muted();
-        *self.current.borrow_mut() = Some((id, view.clone()));
-        self.mute.set_active(muted);
+        *self.current.borrow_mut() = Some((id, view));
         self.refresh_list();
-        self.split.set_show_content(true);
-        view.focus_entry();
-        // Focus in the entry means Space types; move focus to the transcript so Space talks right away.
+        self.drawer.set_show_sidebar(false);
+        // No text field focused, so Space talks right away.
         GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
+    }
+
+    /// Hangs up: stops the persona if it is talking; the conversation stays saved and can be rejoined.
+    fn end_call(self: &Rc<Self>) {
+        self.current.borrow_mut().take();
+        self.list.unselect_all();
+        self.show_empty();
+        self.refresh_list();
     }
 
     fn rename_current(self: &Rc<Self>) {

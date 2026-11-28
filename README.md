@@ -14,6 +14,8 @@ personas are next.
 
 - Personas with a name, system prompt, voice (28 English Kokoro voices), Claude model (Sonnet 5.5 or Opus 5.5) and
   topic words that help speech recognition.
+- A call-style window: tiles for the persona and you (a ring shows who is talking), a call bar (hold to talk,
+  mute, transcript, end call) and the transcript with a text field on the right.
 - Push-to-talk: hold **Space** (or **Ctrl+Space** while typing, or the *Hold to talk* button), release to send. Or type.
 - Replies stream in and are spoken sentence by sentence while they are still being written.
 - Interrupt by talking or typing: the voice stops at once and the persona remembers only what you actually heard.

@@ -1,7 +1,7 @@
 //! `agora`: the Linux app. A few command-line flags manage the API key; otherwise the window opens.
 
 mod app;
-mod conversation_view;
+mod call_view;
 mod persona_editor;
 mod preferences;
 mod window;

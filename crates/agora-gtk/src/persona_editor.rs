@@ -16,7 +16,7 @@ type Refresh = Rc<dyn Fn()>;
 /// Lists personas; picking one calls `on_chosen`. Each row can be edited; "New persona" opens the editor.
 pub fn choose(parent: &adw::ApplicationWindow, core: Rc<Core>, on_chosen: impl Fn(PersonaId) + 'static) {
     let on_chosen = Rc::new(on_chosen);
-    let dialog = adw::Dialog::builder().title("New conversation").content_width(460).content_height(520).build();
+    let dialog = adw::Dialog::builder().title("New call").content_width(460).content_height(520).build();
     let list = gtk::ListBox::builder().css_classes(["boxed-list"]).selection_mode(gtk::SelectionMode::None).build();
     let new_button = gtk::Button::builder().label("New persona…").css_classes(["pill"]).halign(gtk::Align::Center).build();
     let body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(18).margin_top(12).margin_bottom(24).margin_start(18).margin_end(18).build();
