@@ -1,5 +1,6 @@
 //! One open conversation: push-to-talk, typed messages, streaming replies spoken sentence by sentence, interrupting,
-//! mute and retry. A call can have several personas: in each of my turns, the ones I name (or, if I name nobody, the
+//! mute and retry, or always-on listening (I just talk; talking over a persona interrupts it). A call can have several
+//! personas: in each of my turns, the ones I name (or, if I name nobody, the
 //! ones a moderator picks) answer one after another; the next one's reply is prepared while the current one speaks.
 //! All state lives in one task; the UI sends commands and gets events.
 
@@ -11,7 +12,7 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc;
 
 use crate::address;
-use crate::audio::{AudioIn, AudioOut};
+use crate::audio::{AudioIn, AudioOut, Heard, Listener};
 use crate::factory::SpeechEngines;
 use crate::llm::request::role_summary;
 use crate::llm::{ChatRequest, Completion, LlmClient, LlmError, LlmEvent, Moderator, ModeratorRequest};
@@ -29,6 +30,8 @@ pub struct Services {
     pub engines: Arc<dyn SpeechEngines>,
     pub audio_in: Arc<dyn AudioIn>,
     pub audio_out: Arc<dyn AudioOut>,
+    /// Always-on microphone.
+    pub listener: Arc<dyn Listener>,
     /// Where per-turn latency lines are appended (None: not logged to a file).
     pub latency_log: Option<std::path::PathBuf>,
 }
@@ -68,16 +71,24 @@ pub enum SessionEvent {
     Latency(Latency),
     /// Words the voice had to spell out (add them in Preferences → Pronunciations).
     Spelled(Vec<String>),
+    /// Always-on listening is now on or off (off also when the microphone could not be opened).
+    Listening(bool),
 }
 
 enum Msg {
+    /// The Session handle was dropped (the call ended).
+    Close,
     TalkPressed,
     TalkReleased,
     SendText(String),
     Interrupt,
     SetMuted(bool),
     Retry,
-    Transcribed { turn: u64, result: Result<String, String> },
+    Listen(bool),
+    /// From the always-on microphone (`generation` tells apart listening sessions).
+    Heard { generation: u64, heard: Heard },
+    /// `from_listener`: an always-on recording (may be the personas' echo).
+    Transcribed { turn: u64, result: Result<String, String>, from_listener: bool },
     /// The moderator picked a speaker (`Some`) or finished (`None`).
     Picked { turn: u64, persona: Option<PersonaId> },
     LlmDelta { turn: u64, reply: usize, text: String },
@@ -109,6 +120,11 @@ impl Session {
             recording: false,
             turn: None,
             retry: None,
+            listening: false,
+            listen_gen: 0,
+            user_talking: false,
+            deferred: false,
+            recent_spoken: String::new(),
             t0: None,
             latency: Latency::default(),
         };
@@ -131,9 +147,19 @@ impl Session {
     pub fn set_muted(&self, muted: bool) {
         let _ = self.tx.send(Msg::SetMuted(muted));
     }
+    /// Always-on listening on or off (push-to-talk keeps working either way).
+    pub fn listen(&self, on: bool) {
+        let _ = self.tx.send(Msg::Listen(on));
+    }
     /// Asks again after an error (my last message is still stored).
     pub fn retry(&self) {
         let _ = self.tx.send(Msg::Retry);
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Msg::Close);
     }
 }
 
@@ -191,6 +217,15 @@ struct Actor {
     turn: Option<Turn>,
     /// Speakers still owed an answer after a failed turn: Retry asks them.
     retry: Option<Vec<PersonaId>>,
+    /// The always-on microphone is open.
+    listening: bool,
+    listen_gen: u64,
+    /// I'm talking right now (always-on): replies wait until I pause.
+    user_talking: bool,
+    /// My message is stored but its turn waits for me to finish talking.
+    deferred: bool,
+    /// What the personas said lately, to recognise their voice coming back through the microphone.
+    recent_spoken: String,
     /// When I released the talk button or sent text.
     t0: Option<Instant>,
     latency: Latency,
@@ -198,13 +233,21 @@ struct Actor {
 
 impl Actor {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Msg>) {
+        // The actor holds senders itself (for its own tasks, the listener), so the channel never closes on its own:
+        // the Session handle sends Close when dropped.
         while let Some(msg) = rx.recv().await {
+            if matches!(msg, Msg::Close) {
+                break;
+            }
             self.handle(msg);
         }
-        // The Session handle was dropped: stop whatever is going on, keeping what was heard.
+        // The call ended: stop whatever is going on, keeping what was heard; close the microphone.
         self.interrupt_turn();
         if self.recording {
             let _ = self.services.audio_in.stop();
+        }
+        if self.listening {
+            self.services.listener.stop();
         }
     }
 
@@ -222,8 +265,13 @@ impl Actor {
     fn error(&mut self, message: String, retryable: bool) {
         self.emit(SessionEvent::Error { message, retryable });
         if self.turn.is_none() {
-            self.set_state(TurnState::Idle);
+            self.set_idle();
         }
+    }
+
+    /// Nothing to do: idle, or hearing me if I'm talking (always-on).
+    fn set_idle(&mut self) {
+        self.set_state(if self.user_talking { TurnState::Recording } else { TurnState::Idle });
     }
 
     fn settings(&self) -> Settings {
@@ -246,9 +294,11 @@ impl Actor {
             }
             Msg::Interrupt => {
                 self.interrupt_turn();
-                self.set_state(TurnState::Idle);
+                self.set_idle();
             }
             Msg::SetMuted(m) => self.set_muted(m),
+            Msg::Listen(on) => self.listen(on),
+            Msg::Heard { generation, heard } if generation == self.listen_gen && self.listening => self.heard(heard),
             Msg::Retry => {
                 if self.turn.is_none() && !self.recording {
                     self.t0 = Some(Instant::now());
@@ -257,7 +307,7 @@ impl Actor {
                     self.start_turn(speakers);
                 }
             }
-            Msg::Transcribed { turn, result } if turn == self.turn_id => self.transcribed(result),
+            Msg::Transcribed { turn, result, from_listener } if turn == self.turn_id => self.transcribed(result, from_listener),
             Msg::Picked { turn, persona } if self.is_current(turn) => self.picked(persona),
             Msg::LlmDelta { turn, reply, text } if self.is_current(turn) => self.delta(reply, &text),
             Msg::LlmDone { turn, reply, completion } if self.is_current(turn) => self.reply_done(reply, completion),
@@ -299,11 +349,15 @@ impl Actor {
             Ok(a) => a,
             Err(e) => return self.error(e.to_string(), false),
         };
+        self.transcribe(audio, false);
+    }
+
+    /// Starts transcribing a recording (push-to-talk, or a stretch of speech from the always-on microphone).
+    fn transcribe(&mut self, audio: Vec<f32>, from_listener: bool) {
         // Less than a quarter second (an accidental tap), or near-silence: Whisper tends to "hear" phrases like
         // "Thank you." in silence, so don't transcribe it.
         if audio.len() < stt::SAMPLE_RATE as usize / 4 || stt::is_silent(&audio) {
-            self.emit(SessionEvent::NothingHeard);
-            return self.set_state(TurnState::Idle);
+            return self.nothing_heard(!from_listener);
         }
         self.set_state(TurnState::Transcribing);
         let engine = match self.services.engines.stt(&self.settings().stt_model) {
@@ -316,19 +370,84 @@ impl Actor {
         let (tx, turn) = (self.tx.clone(), self.turn_id);
         tokio::task::spawn_blocking(move || {
             let result = engine.transcribe(&audio, &hint).map_err(|e| e.to_string());
-            let _ = tx.send(Msg::Transcribed { turn, result });
+            let _ = tx.send(Msg::Transcribed { turn, result, from_listener });
         });
     }
 
-    fn transcribed(&mut self, result: Result<String, String>) {
+    fn transcribed(&mut self, result: Result<String, String>, from_listener: bool) {
         self.latency.transcription = self.t0.map(|t| t.elapsed());
         match result {
+            Ok(text) if from_listener && is_echo(&text, &self.recent_spoken) => self.nothing_heard(false),
             Ok(text) if is_speech(&text) => self.submit(text.trim()),
-            Ok(_) => {
-                self.emit(SessionEvent::NothingHeard);
+            Ok(_) => self.nothing_heard(!from_listener),
+            Err(e) => self.error(e, false),
+        }
+    }
+
+    /// A recording had nothing to send (`tell`: say so; always-on stays quiet about noise). A message waiting for
+    /// me to finish talking gets its answer now.
+    fn nothing_heard(&mut self, tell: bool) {
+        if tell {
+            self.emit(SessionEvent::NothingHeard);
+        }
+        if self.deferred && !self.user_talking {
+            self.deferred = false;
+            return self.start_turn(None);
+        }
+        if self.turn.is_none() {
+            self.set_idle();
+        }
+    }
+
+    fn listen(&mut self, on: bool) {
+        if on == self.listening {
+            return self.emit(SessionEvent::Listening(on));
+        }
+        self.listen_gen += 1;
+        self.user_talking = false;
+        if on {
+            let (tx, generation) = (self.tx.clone(), self.listen_gen);
+            let listener = self.services.listener.clone();
+            let started = tokio::task::block_in_place(|| {
+                listener.start(Box::new(move |heard| {
+                    let _ = tx.send(Msg::Heard { generation, heard });
+                }))
+            });
+            match started {
+                Ok(()) => self.listening = true,
+                Err(e) => self.emit(SessionEvent::Error { message: format!("Can't listen: {e}"), retryable: false }),
+            }
+        } else {
+            let listener = self.services.listener.clone();
+            tokio::task::block_in_place(|| listener.stop());
+            self.listening = false;
+            if self.deferred {
+                self.deferred = false;
+                self.start_turn(None);
+            } else if self.turn.is_none() && self.state == TurnState::Recording && !self.recording {
                 self.set_state(TurnState::Idle);
             }
-            Err(e) => self.error(e, false),
+        }
+        self.emit(SessionEvent::Listening(self.listening));
+    }
+
+    /// The always-on microphone heard me start talking, or finish a stretch of speech.
+    fn heard(&mut self, heard: Heard) {
+        if self.recording {
+            return; // push-to-talk is held: that recording wins
+        }
+        match heard {
+            Heard::Started => {
+                self.user_talking = true;
+                self.interrupt_turn(); // talking over a persona stops it, as in a real call
+                self.set_state(TurnState::Recording);
+            }
+            Heard::Speech(audio) => {
+                self.user_talking = false;
+                self.t0 = Some(Instant::now());
+                self.latency = Latency::default();
+                self.transcribe(audio, true);
+            }
         }
     }
 
@@ -346,6 +465,12 @@ impl Actor {
         match stored {
             Ok(m) => {
                 self.emit(SessionEvent::UserMessage(m));
+                if self.user_talking {
+                    // I've started talking again: answer once I've finished.
+                    self.deferred = true;
+                    return self.set_idle();
+                }
+                self.deferred = false;
                 self.start_turn(None);
             }
             Err(e) => self.error(e.to_string(), false),
@@ -621,6 +746,7 @@ impl Actor {
                 Ok(m) => self.emit(SessionEvent::AssistantDone(m)),
                 Err(e) => self.emit(SessionEvent::Error { message: e.to_string(), retryable: false }),
             }
+            self.remember_spoken(&c.text);
             // The next reply in line is now the one being heard (or prepared).
             if let Some(next) = self.turn.as_mut().and_then(Turn::front) {
                 let (p, audible) = (next.persona.id, next.audible);
@@ -630,10 +756,20 @@ impl Actor {
         self.finish_turn_if_done();
     }
 
+    fn remember_spoken(&mut self, text: &str) {
+        self.recent_spoken.push(' ');
+        self.recent_spoken.push_str(text);
+        let excess = self.recent_spoken.len().saturating_sub(3000);
+        if excess > 0 {
+            let cut = self.recent_spoken.ceil_char_boundary(excess);
+            self.recent_spoken.drain(..cut);
+        }
+    }
+
     fn finish_turn_if_done(&mut self) {
         if self.turn.as_ref().is_some_and(Turn::is_finished) {
             self.turn = None;
-            self.set_state(TurnState::Idle);
+            self.set_idle();
         } else if let Some(t) = &self.turn
             && t.replies.iter().all(Option::is_none)
             && t.choosing
@@ -663,6 +799,7 @@ impl Actor {
             if i != front || heard.trim().is_empty() {
                 continue; // nothing of it reached me: store nothing
             }
+            self.remember_spoken(&heard);
             let stored = self
                 .services
                 .store
@@ -722,6 +859,21 @@ impl Actor {
         }
         self.emit(SessionEvent::Latency(l));
     }
+}
+
+/// Whether `text` (heard by the always-on microphone) is mostly the personas' own words coming back from the
+/// speakers: at least three words, and most of its word pairs appear in what they said lately.
+fn is_echo(text: &str, spoken: &str) -> bool {
+    let words = |t: &str| -> Vec<String> {
+        t.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+    };
+    let (heard, said) = (words(text), words(spoken));
+    if heard.len() < 3 {
+        return false;
+    }
+    let pairs: std::collections::HashSet<(&str, &str)> = said.windows(2).map(|w| (w[0].as_str(), w[1].as_str())).collect();
+    let found = heard.windows(2).filter(|w| pairs.contains(&(w[0].as_str(), w[1].as_str()))).count();
+    found * 10 >= (heard.len() - 1) * 6
 }
 
 /// Whisper writes things like "[BLANK_AUDIO]" or "(silence)" when nothing was said.

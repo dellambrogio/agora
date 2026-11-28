@@ -40,6 +40,8 @@ impl Paths {
 pub enum AssetKind {
     Whisper,
     Kokoro,
+    /// Voice activity detection (always-on listening).
+    Vad,
 }
 
 /// A downloadable model.
@@ -98,10 +100,27 @@ pub const CATALOG: &[Asset] = &[
         install_name: "kokoro-multi-lang-v1_0",
         archive: true,
     },
+    Asset {
+        id: "silero-vad",
+        label: "Silero voice detector (hears when you talk)",
+        kind: AssetKind::Vad,
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+        size: 643_854,
+        sha256: "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+        install_name: "silero_vad.onnx",
+        archive: false,
+    },
 ];
 
+/// Whisper small on desktop; base on phones (about 3x faster, see `stt_threads` for the measurements).
+#[cfg(not(target_os = "android"))]
 pub const DEFAULT_WHISPER: &str = "whisper-small.en";
+#[cfg(target_os = "android")]
+pub const DEFAULT_WHISPER: &str = "whisper-base.en";
 pub const DEFAULT_KOKORO: &str = "kokoro-multi-lang-v1_0";
+pub const DEFAULT_VAD: &str = "silero-vad";
+/// What the app needs to work: downloaded on first run.
+pub const DEFAULTS: [&str; 3] = [DEFAULT_WHISPER, DEFAULT_KOKORO, DEFAULT_VAD];
 
 pub fn find(id: &str) -> Option<&'static Asset> {
     CATALOG.iter().find(|a| a.id == id)
@@ -262,6 +281,6 @@ mod tests {
         let mut ids: Vec<_> = CATALOG.iter().map(|a| a.id).collect();
         ids.dedup();
         assert_eq!(ids.len(), CATALOG.len());
-        assert!(find(DEFAULT_WHISPER).is_some() && find(DEFAULT_KOKORO).is_some());
+        assert!(DEFAULTS.iter().all(|id| find(id).is_some()));
     }
 }

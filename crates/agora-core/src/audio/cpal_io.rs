@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -148,16 +149,45 @@ struct Device {
     _keepalive: mpsc::Sender<()>,
 }
 
+/// A copy of what the speakers play (mono, at the device's rate), for echo cancellation. Collects only while enabled.
+#[derive(Clone)]
+pub struct RenderTap {
+    pub rate: u32,
+    buf: Arc<Mutex<VecDeque<f32>>>,
+    on: Arc<AtomicBool>,
+}
+
+impl RenderTap {
+    pub fn enable(&self, on: bool) {
+        self.on.store(on, Ordering::Relaxed);
+        if !on {
+            self.buf.lock().unwrap().clear();
+        }
+    }
+    /// Everything played since the last call.
+    pub fn take(&self) -> Vec<f32> {
+        self.buf.lock().unwrap().drain(..).collect()
+    }
+}
+
 /// Plays queued speech on the default output device. The stream is opened on first use and kept open (silent when
 /// idle), so starting to speak has no device-open delay.
 pub struct CpalOutput {
     queue: Arc<Mutex<Queue>>,
     device: Mutex<Option<Device>>,
+    tap: Arc<Mutex<VecDeque<f32>>>,
+    tap_on: Arc<AtomicBool>,
 }
 
 impl CpalOutput {
     pub fn new() -> Self {
-        Self { queue: Arc::default(), device: Mutex::new(None) }
+        Self { queue: Arc::default(), device: Mutex::new(None), tap: Arc::default(), tap_on: Arc::default() }
+    }
+
+    /// The echo reference for always-on listening (opens the output device if needed).
+    pub fn render_tap(&self) -> Result<RenderTap, AudioError> {
+        let (rate, _) = self.ensure_device()?;
+        Ok(RenderTap { rate, buf: self.tap.clone(), on: self.tap_on.clone() })
     }
 
     fn ensure_device(&self) -> Result<(u32, usize), AudioError> {
@@ -167,7 +197,7 @@ impl CpalOutput {
         }
         let (keep_tx, keep_rx) = mpsc::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::channel();
-        let queue = self.queue.clone();
+        let (queue, tap) = (self.queue.clone(), Tap { buf: self.tap.clone(), on: self.tap_on.clone() });
         std::thread::spawn(move || {
             let built = (|| {
                 let d = cpal::default_host().default_output_device().ok_or(AudioError::NoDevice("speaker"))?;
@@ -175,9 +205,9 @@ impl CpalOutput {
                 let (rate, channels, format) = (cfg.sample_rate(), cfg.channels() as usize, cfg.sample_format());
                 let config: StreamConfig = cfg.into();
                 let stream = match format {
-                    SampleFormat::F32 => build_output::<f32>(&d, config, queue),
-                    SampleFormat::I16 => build_output::<i16>(&d, config, queue),
-                    SampleFormat::I32 => build_output::<i32>(&d, config, queue),
+                    SampleFormat::F32 => build_output::<f32>(&d, config, queue, tap.clone()),
+                    SampleFormat::I16 => build_output::<i16>(&d, config, queue, tap.clone()),
+                    SampleFormat::I32 => build_output::<i32>(&d, config, queue, tap.clone()),
                     other => Err(AudioError::Device(format!("unsupported speaker format {other}"))),
                 }?;
                 Ok::<_, AudioError>((stream, rate, channels))
@@ -227,10 +257,19 @@ impl AudioOut for CpalOutput {
     }
 }
 
-fn build_output<T>(d: &cpal::Device, config: StreamConfig, queue: Arc<Mutex<Queue>>) -> Result<cpal::Stream, AudioError>
+/// The output callback's side of [`RenderTap`].
+#[derive(Clone)]
+struct Tap {
+    buf: Arc<Mutex<VecDeque<f32>>>,
+    on: Arc<AtomicBool>,
+}
+
+fn build_output<T>(d: &cpal::Device, config: StreamConfig, queue: Arc<Mutex<Queue>>, tap: Tap) -> Result<cpal::Stream, AudioError>
 where
     T: SizedSample + FromSample<f32> + Send + 'static,
+    f32: FromSample<T>,
 {
+    let (channels, rate) = (config.channels as usize, config.sample_rate as usize);
     let stream = d
         .build_output_stream(
             config,
@@ -254,6 +293,13 @@ where
                         out[i..].fill(T::from_sample(0.0));
                     }
                     Err(_) => out.fill(T::from_sample(0.0)), // being stopped right now: output silence
+                }
+                if tap.on.load(Ordering::Relaxed)
+                    && let Ok(mut b) = tap.buf.try_lock()
+                {
+                    b.extend(out.chunks(channels).map(|f| f32::from_sample(f[0])));
+                    let excess = b.len().saturating_sub(rate * 2); // nobody reading: keep at most 2 s
+                    b.drain(..excess);
                 }
                 for f in finished {
                     f(true);

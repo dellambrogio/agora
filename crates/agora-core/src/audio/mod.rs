@@ -1,9 +1,11 @@
 //! Microphone and speakers: the traits the rest of the core uses, and the cpal implementation.
 
 mod cpal_io;
+pub mod listen;
 pub mod resample;
 
-pub use cpal_io::{CpalInput, CpalOutput};
+pub use cpal_io::{CpalInput, CpalOutput, RenderTap};
+pub use listen::{CpalListener, Heard, Listener, OnHeard};
 
 use crate::tts::Speech;
 

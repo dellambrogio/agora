@@ -10,7 +10,7 @@ use crate::store::{Result, Store};
 use crate::tts::kokoro_speaker;
 
 /// The gallery's persona files, in display order.
-const GALLERY: [(&str, &str); 12] = [
+const GALLERY: [(&str, &str); 14] = [
     ("ml-expert", include_str!("../../../personas/ml-expert/persona.md")),
     ("mobile-developer", include_str!("../../../personas/mobile-developer/persona.md")),
     ("software-architect", include_str!("../../../personas/software-architect/persona.md")),
@@ -23,6 +23,8 @@ const GALLERY: [(&str, &str); 12] = [
     ("writing-coach", include_str!("../../../personas/writing-coach/persona.md")),
     ("startup-advisor", include_str!("../../../personas/startup-advisor/persona.md")),
     ("science-explainer", include_str!("../../../personas/science-explainer/persona.md")),
+    ("progressive", include_str!("../../../personas/progressive/persona.md")),
+    ("conservative", include_str!("../../../personas/conservative/persona.md")),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,7 +101,7 @@ mod tests {
     #[test]
     fn built_in_gallery_is_complete_and_varied() {
         let g = gallery();
-        assert_eq!(g.len(), 12);
+        assert_eq!(g.len(), 14);
         let mut names: Vec<_> = g.iter().map(|p| p.name.to_lowercase()).collect();
         names.sort();
         names.dedup();

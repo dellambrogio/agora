@@ -19,7 +19,7 @@ pub fn download_defaults(parent: &adw::ApplicationWindow, core: Rc<Core>) {
 }
 
 pub fn missing_defaults(core: &Core) -> Vec<&'static Asset> {
-    [assets::DEFAULT_WHISPER, assets::DEFAULT_KOKORO]
+    assets::DEFAULTS
         .iter()
         .filter_map(|id| assets::find(id))
         .filter(|a| !core.paths.is_installed(a))
@@ -38,7 +38,7 @@ fn build(parent: &adw::ApplicationWindow, core: Rc<Core>, start_default_download
     dialog.present(Some(parent));
     if start_default_downloads {
         for (asset, start) in starters {
-            if [assets::DEFAULT_WHISPER, assets::DEFAULT_KOKORO].contains(&asset.id) && !core.paths.is_installed(asset) {
+            if assets::DEFAULTS.contains(&asset.id) && !core.paths.is_installed(asset) {
                 start();
             }
         }

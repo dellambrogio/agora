@@ -5,7 +5,8 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::*;
-use crate::fakes::{FakeAudioIn, FakeAudioOut, FakeEngines, FakeLlm, FakeModerator, Step};
+use crate::audio::Heard;
+use crate::fakes::{FakeAudioIn, FakeAudioOut, FakeEngines, FakeListener, FakeLlm, FakeModerator, Step};
 use crate::llm::LlmError;
 use crate::model::{PersonaDraft, Role};
 use crate::settings::Settings;
@@ -21,6 +22,7 @@ struct Rig {
     engines: Arc<FakeEngines>,
     mic: Arc<FakeAudioIn>,
     out: Arc<FakeAudioOut>,
+    ears: Arc<FakeListener>,
     session: Session,
     events: mpsc::UnboundedReceiver<SessionEvent>,
     conversation: i64,
@@ -46,6 +48,7 @@ fn group(names: &[&str]) -> Rig {
     let (llm, engines) = (Arc::new(FakeLlm::default()), Arc::new(FakeEngines::default()));
     let moderator = Arc::new(FakeModerator::default());
     let (mic, out) = (Arc::new(FakeAudioIn::default()), Arc::new(FakeAudioOut::default()));
+    let ears = Arc::new(FakeListener::default());
     let services = Arc::new(Services {
         store: store.clone(),
         llm: llm.clone(),
@@ -53,13 +56,14 @@ fn group(names: &[&str]) -> Rig {
         engines: engines.clone(),
         audio_in: mic.clone(),
         audio_out: out.clone(),
+        listener: ears.clone(),
         latency_log: None,
     });
     let (tx, events) = mpsc::unbounded_channel();
     let session = Session::start(services, conversation, move |e| {
         let _ = tx.send(e);
     });
-    Rig { store, llm, moderator, engines, mic, out, session, events, conversation }
+    Rig { store, llm, moderator, engines, mic, out, ears, session, events, conversation }
 }
 
 impl Rig {
@@ -103,6 +107,19 @@ impl Rig {
         self.session.talk_released();
     }
 
+    /// Turns always-on listening on and waits until it is.
+    async fn listen(&mut self) {
+        self.session.listen(true);
+        self.wait("listening", |e| *e == SessionEvent::Listening(true)).await;
+    }
+
+    /// Simulates saying `transcript` with always-on listening: start, then the pause.
+    fn speak(&self, transcript: &str) {
+        self.engines.stt.queued.lock().unwrap().push_back(transcript.into());
+        self.ears.hear(Heard::Started);
+        self.ears.hear(Heard::Speech(speech()));
+    }
+
     fn speakers(&self) -> Vec<Option<i64>> {
         self.store.lock().unwrap().messages(self.conversation).unwrap().into_iter().map(|m| m.speaker).collect()
     }
@@ -110,6 +127,11 @@ impl Rig {
     fn messages(&self) -> Vec<(Role, String)> {
         self.store.lock().unwrap().messages(self.conversation).unwrap().into_iter().map(|m| (m.role, m.text)).collect()
     }
+}
+
+/// One second of "speech" (loud enough not to count as silence).
+fn speech() -> Vec<f32> {
+    (0..16_000).map(|i| 0.1 * (i as f32 * 0.05).sin()).collect()
 }
 
 fn reply(texts: &[&'static str]) -> Vec<Step> {
@@ -293,7 +315,7 @@ async fn moderator_picks_speakers_who_answer_in_turn_and_hear_each_other() {
     assert_eq!(reqs.len(), 2);
     let last = reqs[1].messages.last().unwrap()["content"].clone();
     assert_eq!(last, json!([{ "type": "text", "text": "[User]: I'm stressed about the rewrite." }, { "type": "text", "text": "[Therapist]: Take a breath. " }]));
-    assert!(reqs[1].system.contains("You are Architect, in a group voice call"));
+    assert!(reqs[1].system.contains("You are Architect, in a group voice chat"));
 
     r.out.complete_next();
     assert_eq!(r.wait_done().await.speaker, Some(2));
@@ -363,4 +385,122 @@ async fn failing_speaker_stops_the_turn_and_retry_asks_again() {
     r.wait_done().await;
     r.wait_done().await;
     assert_eq!(r.speakers(), vec![None, Some(1), Some(2)]);
+}
+
+// --- always-on listening ---
+
+#[tokio::test(flavor = "multi_thread")]
+async fn always_on_hears_me_and_answers_when_i_pause() {
+    let mut r = rig();
+    r.listen().await;
+    assert!(r.ears.is_listening());
+    r.llm.script(reply(&["Rank sixteen."]));
+    r.ears.hear(Heard::Started);
+    r.wait("hearing me", |e| *e == SessionEvent::State(TurnState::Recording)).await;
+    r.engines.stt.queued.lock().unwrap().push_back("What rank?".into());
+    r.ears.hear(Heard::Speech(speech()));
+    let SessionEvent::UserMessage(m) = r.wait("my message", |e| matches!(e, SessionEvent::UserMessage(_))).await else { unreachable!() };
+    assert_eq!(m.text, "What rank?");
+    r.wait_queued(1).await;
+    r.out.complete_all();
+    assert_eq!(r.wait_done().await.text, "Rank sixteen.");
+
+    r.session.listen(false);
+    r.wait("not listening", |e| *e == SessionEvent::Listening(false)).await;
+    assert!(!r.ears.is_listening());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn talking_over_a_persona_interrupts_it() {
+    let mut r = rig();
+    r.listen().await;
+    r.llm.script(reply(&["First sentence here. ", "Second sentence here."]));
+    r.speak("Tell me about LoRA.");
+    r.wait_queued(2).await;
+    r.out.complete_next(); // I heard the first sentence
+    r.ears.hear(Heard::Started);
+    let cut = r.wait_done().await;
+    assert!(cut.interrupted && cut.text.starts_with("First sentence here."), "{cut:?}");
+    assert!(r.out.stopped());
+    r.wait("hearing me", |e| *e == SessionEvent::State(TurnState::Recording)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn talking_again_before_the_answer_waits_for_me_to_finish() {
+    let mut r = rig();
+    r.listen().await;
+    r.engines.stt.delay_ms.store(150, std::sync::atomic::Ordering::SeqCst);
+    r.llm.script(reply(&["Both parts heard."]));
+    r.speak("I want to rewrite the backend,");
+    r.ears.hear(Heard::Started); // ... and go on before the first part is transcribed
+    r.wait("first part", |e| matches!(e, SessionEvent::UserMessage(_))).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(r.llm.request_count(), 0, "no answer while I'm still talking");
+    r.engines.stt.queued.lock().unwrap().push_back("but I'm worried about the data.".into());
+    r.ears.hear(Heard::Speech(speech()));
+    r.wait_queued(1).await;
+    r.out.complete_all();
+    r.wait_done().await;
+    assert_eq!(r.llm.request_count(), 1, "one answer for both parts");
+    let mine: Vec<String> = r.messages().into_iter().filter(|(role, _)| *role == Role::User).map(|(_, t)| t).collect();
+    assert_eq!(mine, ["I want to rewrite the backend,", "but I'm worried about the data."]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_personas_own_voice_coming_back_is_ignored() {
+    let mut r = rig();
+    r.listen().await;
+    r.llm.script(reply(&["Start with a small adapter rank."]));
+    r.speak("What rank?");
+    r.wait_queued(1).await;
+    r.out.complete_all();
+    r.wait_done().await;
+    r.speak("start with a small adapter"); // the speakers' echo, transcribed
+    r.wait("back to idle", |e| *e == SessionEvent::State(TurnState::Idle)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(r.messages().len(), 2, "the echo is not stored as my message");
+    assert_eq!(r.llm.request_count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_to_talk_still_works_while_listening() {
+    let mut r = rig();
+    r.listen().await;
+    r.llm.script(reply(&["Yes."]));
+    r.session.talk_pressed();
+    r.ears.hear(Heard::Started); // the always-on mic hears the same words: ignored while the button is held
+    r.say("Can you hear me?");
+    r.wait_queued(1).await;
+    r.out.complete_all();
+    r.wait_done().await;
+    assert_eq!(r.messages().len(), 2);
+}
+
+#[test]
+fn echo_needs_three_words_mostly_said_by_the_personas() {
+    let said = "Start with a small adapter rank, then measure it.";
+    assert!(is_echo("start with a small adapter", said));
+    assert!(is_echo("Then measure it.", said));
+    assert!(!is_echo("yes", said), "short replies are never echo");
+    assert!(!is_echo("start with the data instead", said));
+    assert!(!is_echo("What about a bigger model?", said));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_the_call_closes_the_microphone_and_stops_the_reply() {
+    let mut r = rig();
+    r.listen().await;
+    r.llm.script(vec![Step::Text("Thinking about it. "), Step::Hold]);
+    r.speak("What rank?");
+    r.wait_queued(1).await;
+    let Rig { session, ears, llm, out, .. } = r;
+    drop(session);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while ears.is_listening() || !llm.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("microphone closed and reply cancelled");
+    assert!(out.stopped(), "the voice stops too");
 }

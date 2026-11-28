@@ -40,6 +40,11 @@ impl Store {
         Self::init(Connection::open(path)?, Box::new(now_millis))
     }
 
+    /// A database file with its own clock (demo data with made-up dates).
+    pub fn open_with_clock(path: &Path, clock: impl Fn() -> Millis + Send + 'static) -> Result<Self> {
+        Self::init(Connection::open(path)?, Box::new(clock))
+    }
+
     /// An in-memory database with a fixed clock, for tests.
     pub fn in_memory(clock: impl Fn() -> Millis + Send + 'static) -> Result<Self> {
         Self::init(Connection::open_in_memory()?, Box::new(clock))

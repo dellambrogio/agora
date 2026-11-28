@@ -25,7 +25,7 @@ pub fn group_block(persona: &Persona, call: &[Persona]) -> String {
     let others: Vec<String> =
         call.iter().filter(|p| p.id != persona.id).map(|p| format!("- {}: {}", p.name, role_summary(p))).collect();
     format!(
-        "You are {name}, in a group voice call with the user and:\n{others}\n\n\
+        "You are {name}, in a group voice chat with the user and:\n{others}\n\n\
          Messages from the others reach you as \"[Name]: ...\" and the user's as \"[User]: ...\". Speak only as \
          yourself: never write lines for the others, and don't start your reply with your name or a label in brackets. \
          Keep it brief. If someone already made a point, don't repeat it: agree, disagree or build on it, and say who \
@@ -227,7 +227,7 @@ mod tests {
             ]
         );
         assert!(r.system.starts_with("You are a calm listener."));
-        assert!(r.system.contains("You are Therapist, in a group voice call with the user and:\n- Architect: You are a software architect."));
+        assert!(r.system.contains("You are Therapist, in a group voice chat with the user and:\n- Architect: You are a software architect."));
 
         // The architect's own turn goes back as text only (no thinking blocks in group calls).
         let a = ChatRequest::for_call(&arch, &call, &history, &[]);

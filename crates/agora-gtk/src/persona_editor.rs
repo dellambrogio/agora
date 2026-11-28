@@ -15,7 +15,7 @@ type Refresh = Rc<dyn Fn()>;
 
 /// New call: tick 1–4 personas and start. Each row can be edited; "New persona" opens the editor.
 pub fn choose(parent: &adw::ApplicationWindow, core: Rc<Core>, on_chosen: impl Fn(Vec<PersonaId>) + 'static) {
-    picker(parent, core, "New call", "Start call", 4, Vec::new(), Rc::new(on_chosen));
+    picker(parent, core, "New chat", "Start chat", 4, Vec::new(), Rc::new(on_chosen));
 }
 
 /// Add person: pick one persona that is not in the call yet.
@@ -36,7 +36,7 @@ fn picker(
     let list = gtk::ListBox::builder().css_classes(["boxed-list"]).selection_mode(gtk::SelectionMode::None).build();
     let new_button = gtk::Button::builder().label("New persona…").css_classes(["pill"]).build();
     let hint = gtk::Label::builder()
-        .label(if max > 1 { "Pick one persona, or up to four for a group call." } else { "Pick who joins the call." })
+        .label(if max > 1 { "Pick one persona, or up to four for a group chat." } else { "Pick who joins the chat." })
         .css_classes(["dim-label"])
         .build();
     let body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(18).margin_top(12).margin_bottom(24).margin_start(18).margin_end(18).build();

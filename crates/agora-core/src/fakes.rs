@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::audio::{AudioError, AudioIn, AudioOut, OnDone};
+use crate::audio::{AudioError, AudioIn, AudioOut, Heard, Listener, OnDone, OnHeard};
 use crate::stt::{SpeechToText, SttError};
 use crate::tts::{Speech, TextToSpeech, TtsError, Voice};
 
@@ -108,17 +108,49 @@ impl AudioIn for FakeAudioIn {
     }
 }
 
-/// Speech recognition that returns a set transcript and records the hint it got.
+/// An always-on microphone the test speaks into with `hear`.
+#[derive(Default)]
+pub struct FakeListener {
+    on_heard: Mutex<Option<OnHeard>>,
+}
+
+impl FakeListener {
+    pub fn hear(&self, heard: Heard) {
+        if let Some(f) = self.on_heard.lock().unwrap().as_ref() {
+            f(heard);
+        }
+    }
+    pub fn is_listening(&self) -> bool {
+        self.on_heard.lock().unwrap().is_some()
+    }
+}
+
+impl Listener for FakeListener {
+    fn start(&self, on_heard: OnHeard) -> Result<(), AudioError> {
+        *self.on_heard.lock().unwrap() = Some(on_heard);
+        Ok(())
+    }
+    fn stop(&self) {
+        *self.on_heard.lock().unwrap() = None;
+    }
+}
+
+/// Speech recognition that returns set transcripts (queued ones first, then `transcript`) and records the hint it
+/// got. `delay_ms` makes it slow.
 #[derive(Default)]
 pub struct FakeStt {
     pub transcript: Mutex<String>,
+    pub queued: Mutex<VecDeque<String>>,
+    pub delay_ms: AtomicUsize,
     pub last_hint: Mutex<String>,
 }
 
 impl SpeechToText for FakeStt {
     fn transcribe(&self, _audio: &[f32], hint: &str) -> Result<String, SttError> {
         *self.last_hint.lock().unwrap() = hint.into();
-        Ok(self.transcript.lock().unwrap().clone())
+        let next = self.queued.lock().unwrap().pop_front();
+        std::thread::sleep(std::time::Duration::from_millis(self.delay_ms.load(Ordering::SeqCst) as u64));
+        Ok(next.unwrap_or_else(|| self.transcript.lock().unwrap().clone()))
     }
 }
 

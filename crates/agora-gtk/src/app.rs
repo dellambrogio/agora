@@ -2,8 +2,8 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use agora_core::assets::Paths;
-use agora_core::audio::{CpalInput, CpalOutput};
+use agora_core::assets::{self, Paths};
+use agora_core::audio::{CpalInput, CpalListener, CpalOutput};
 use agora_core::factory::Engines;
 use agora_core::llm::{ClaudeClient, ClaudeModerator};
 use agora_core::secrets::{KeyringStore, SecretStore, UnavailableStore};
@@ -41,6 +41,7 @@ impl Core {
             engines: engines.clone(),
             audio_in: Arc::new(CpalInput::new()),
             audio_out: audio_out.clone(),
+            listener: Arc::new(CpalListener::new(audio_out.clone(), paths.asset(assets::find(assets::DEFAULT_VAD).expect("in catalog")))),
             latency_log: Some(paths.root.join("latency.log")),
         });
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;

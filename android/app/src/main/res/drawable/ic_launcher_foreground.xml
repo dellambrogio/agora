@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Agora icon: two speech bubbles, a sound wave in the front one (data/icons/dev.agora.Agora.svg). -->
+    <group
+        android:scaleX="0.35"
+        android:scaleY="0.35"
+        android:translateX="9.2"
+        android:translateY="5.4">
+        <path
+            android:fillColor="#FF8FE3D9"
+            android:pathData="M116,60h72a26,26 0,0 1,26 26v40a26,26 0,0 1,-26 26h-2v24l-28,-24h-42a26,26 0,0 1,-26 -26V86a26,26 0,0 1,26 -26z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M68,100h74a26,26 0,0 1,26 26v42a26,26 0,0 1,-26 26H98l-28,24v-24h-2a26,26 0,0 1,-26 -26v-42a26,26 0,0 1,26 -26z" />
+        <path
+            android:fillColor="#FF3B2F8F"
+            android:pathData="M70,139a5,5 0,0 1,5 5v6a5,5 0,0 1,-10 0v-6a5,5 0,0 1,5 -5zM88,129a5,5 0,0 1,5 5v26a5,5 0,0 1,-10 0v-26a5,5 0,0 1,5 -5zM106,119a5,5 0,0 1,5 5v46a5,5 0,0 1,-10 0v-46a5,5 0,0 1,5 -5zM124,131a5,5 0,0 1,5 5v22a5,5 0,0 1,-10 0v-22a5,5 0,0 1,5 -5zM142,140a5,5 0,0 1,5 5v4a5,5 0,0 1,-10 0v-4a5,5 0,0 1,5 -5z" />
+    </group>
+</vector>

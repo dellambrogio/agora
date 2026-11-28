@@ -16,6 +16,7 @@ use crate::app::Core;
 /// A participant tile: avatar, name and what they are doing.
 struct Tile {
     root: gtk::Box,
+    sub: gtk::Label,
     status: gtk::Label,
 }
 
@@ -35,7 +36,7 @@ impl Tile {
         root.append(&title);
         root.append(&sub);
         root.append(&status);
-        Self { root, status }
+        Self { root, sub, status }
     }
 
     fn set(&self, status: &str, ring: Option<&str>) {
@@ -63,6 +64,11 @@ pub struct CallView {
     toasts: adw::ToastOverlay,
     entry: gtk::Entry,
     talk: gtk::Button,
+    /// Always-on (true) or hold-to-talk mic mode.
+    mode: gtk::gio::SimpleAction,
+    /// Always-on listening is running (always-on mode only).
+    listening: Cell<bool>,
+    state: Cell<TurnState>,
     mute: gtk::ToggleButton,
     transcript_toggle: gtk::ToggleButton,
     panel: adw::OverlaySplitView,
@@ -123,11 +129,26 @@ impl CallView {
         tile_box.append(&me_tile.root);
 
         // Call controls.
-        let talk = gtk::Button::builder()
-            .tooltip_text("Hold to talk, release to send (keyboard: hold Space, or Ctrl+Space while typing)")
-            .css_classes(["pill", "suggested-action", "talk"])
-            .build();
+        let talk = gtk::Button::builder().css_classes(["pill", "talk"]).build();
         talk.set_child(Some(&adw::ButtonContent::builder().icon_name("audio-input-microphone-symbolic").label("Hold to talk").build()));
+        // Mic mode: always listening, or hold to talk.
+        let hands_free = Settings::load(&core.store()).map(|s| s.hands_free).unwrap_or(true);
+        let mode = gtk::gio::SimpleAction::new_stateful("mic-mode", Some(glib::VariantTy::STRING), &(if hands_free { "always" } else { "hold" }).to_variant());
+        let actions = gtk::gio::SimpleActionGroup::new();
+        actions.add_action(&mode);
+        let menu = gtk::gio::Menu::new();
+        menu.append(Some("Always listening: just talk"), Some("call.mic-mode::always"));
+        menu.append(Some("Hold to talk"), Some("call.mic-mode::hold"));
+        let mode_button = gtk::MenuButton::builder()
+            .icon_name("pan-up-symbolic")
+            .menu_model(&menu)
+            .tooltip_text("Microphone mode")
+            .css_classes(["circular", "flat"])
+            .valign(gtk::Align::Center)
+            .build();
+        let talk_group = gtk::Box::builder().spacing(4).build();
+        talk_group.append(&talk);
+        talk_group.append(&mode_button);
         let mute = gtk::ToggleButton::builder()
             .icon_name("audio-volume-high-symbolic")
             .tooltip_text("Mute the voice (text only)")
@@ -141,17 +162,18 @@ impl CallView {
             .build();
         let end = gtk::Button::builder()
             .icon_name("call-stop-symbolic")
-            .tooltip_text("End call (the conversation stays saved)")
+            .tooltip_text("End chat (the conversation stays saved)")
             .css_classes(["circular", "callbutton", "destructive-action"])
             .build();
         let controls = gtk::Box::builder().spacing(16).halign(gtk::Align::Center).margin_bottom(24).margin_top(12).css_classes(["callbar"]).build();
         let add_person = gtk::Button::builder()
             .icon_name("contact-new-symbolic")
-            .tooltip_text("Add a persona to this call")
+            .tooltip_text("Add a persona to this chat")
             .css_classes(["circular", "callbutton"])
             .sensitive(call.len() < 4)
             .build();
-        controls.append(&talk);
+        controls.insert_action_group("call", Some(&actions));
+        controls.append(&talk_group);
         controls.append(&mute);
         controls.append(&add_person);
         controls.append(&transcript_toggle);
@@ -204,6 +226,9 @@ impl CallView {
             toasts,
             entry,
             talk,
+            mode,
+            listening: Cell::new(false),
+            state: Cell::new(TurnState::Idle),
             mute,
             transcript_toggle,
             panel,
@@ -220,6 +245,10 @@ impl CallView {
         view.mute.set_active(muted);
         view.update_mute_icon();
         view.connect(&send, &end, on_end);
+        view.update_talk();
+        if view.hands_free() {
+            view.session.listen(true);
+        }
         add_person.connect_clicked(move |_| on_add_person());
 
         let weak = Rc::downgrade(&view);
@@ -238,14 +267,20 @@ impl CallView {
         click.set_propagation_phase(gtk::PropagationPhase::Capture);
         let v = Rc::downgrade(self);
         click.connect_pressed(move |_, _, _, _| {
-            if let Some(v) = v.upgrade() {
+            if let Some(v) = v.upgrade()
+                && !v.hands_free()
+            {
                 v.press();
             }
         });
         let v = Rc::downgrade(self);
         click.connect_released(move |_, _, _, _| {
             if let Some(v) = v.upgrade() {
-                v.release();
+                if v.hands_free() {
+                    v.session.listen(!v.listening.get()); // mic on / off
+                } else {
+                    v.release();
+                }
             }
         });
         let v = Rc::downgrade(self);
@@ -284,11 +319,58 @@ impl CallView {
                 }
             }
         });
+        let v = Rc::downgrade(self);
+        self.mode.connect_activate(move |a, target| {
+            let (Some(v), Some(target)) = (v.upgrade(), target.and_then(|t| t.str().map(String::from))) else { return };
+            a.set_state(&target.to_variant());
+            let on = target == "always";
+            {
+                let store = v.core.store();
+                let mut s = Settings::load(&store).unwrap_or_default();
+                s.hands_free = on;
+                let _ = s.save(&store);
+            }
+            v.session.listen(on);
+            v.update_talk();
+        });
         let panel = self.panel.clone();
         self.transcript_toggle.connect_toggled(move |b| panel.set_show_sidebar(b.is_active()));
         let toggle = self.transcript_toggle.clone();
         self.panel.connect_show_sidebar_notify(move |p| toggle.set_active(p.shows_sidebar()));
         end.connect_clicked(move |_| on_end());
+    }
+
+    fn hands_free(&self) -> bool {
+        self.mode.state().and_then(|s| s.str().map(|m| m == "always")).unwrap_or(true)
+    }
+
+    /// The talk button and my tile, for the mic mode and what is going on.
+    fn update_talk(&self) {
+        let (hands_free, on, s) = (self.hands_free(), self.listening.get(), self.state.get());
+        let talking = s == TurnState::Recording;
+        let (icon, label, tip, sub) = match (hands_free, on) {
+            (true, true) => (
+                "audio-input-microphone-symbolic",
+                if talking { "Hearing you…" } else { "Listening" },
+                "Just talk; talking over a persona interrupts it. Click to turn the microphone off.",
+                "always listening",
+            ),
+            (true, false) => ("microphone-disabled-symbolic", "Mic off", "Click to turn the microphone on", "mic off"),
+            (false, _) => (
+                "audio-input-microphone-symbolic",
+                if talking { "Listening…" } else { "Hold to talk" },
+                "Hold to talk, release to send (keyboard: hold Space, or Ctrl+Space while typing)",
+                "push to talk",
+            ),
+        };
+        if let Some(content) = self.talk.child().and_downcast::<adw::ButtonContent>() {
+            content.set_icon_name(icon);
+            content.set_label(label);
+        }
+        self.talk.set_tooltip_text(Some(tip));
+        let lit = !hands_free || on;
+        if lit { self.talk.add_css_class("suggested-action") } else { self.talk.remove_css_class("suggested-action") }
+        self.me_tile.sub.set_text(sub);
     }
 
     fn update_mute_icon(&self) {
@@ -365,6 +447,10 @@ impl CallView {
                 self.banner.set_revealed(true);
             }
             SessionEvent::NothingHeard => self.toast("Didn't catch that. Hold the button while you speak."),
+            SessionEvent::Listening(on) => {
+                self.listening.set(on);
+                self.update_talk();
+            }
             SessionEvent::Spelled(words) => {
                 self.toast(&format!("Spelled out: {}. Add a pronunciation in Preferences.", words.join(", ")))
             }
@@ -404,6 +490,7 @@ impl CallView {
 
     fn set_state(&self, s: TurnState) {
         let me = match s {
+            TurnState::Recording if self.hands_free() => ("talking…", Some("listening")),
             TurnState::Recording => ("listening…", Some("listening")),
             TurnState::Transcribing => ("transcribing…", Some("thinking")),
             _ => ("", None),
@@ -413,13 +500,14 @@ impl CallView {
             match s {
                 TurnState::Choosing => tile.set("…", None),
                 TurnState::Thinking(p) if p == *id => tile.set("thinking…", Some("thinking")),
-                TurnState::Speaking(p) if p == *id => tile.set("speaking… press talk to interrupt", Some("speaking")),
+                TurnState::Speaking(p) if p == *id => {
+                    tile.set(if self.hands_free() { "speaking… talk to interrupt" } else { "speaking… press talk to interrupt" }, Some("speaking"))
+                }
                 _ => tile.set("", None),
             }
         }
-        if let Some(content) = self.talk.child().and_downcast::<adw::ButtonContent>() {
-            content.set_label(if s == TurnState::Recording { "Listening…" } else { "Hold to talk" });
-        }
+        self.state.set(s);
+        self.update_talk();
     }
 
     fn add_message(&self, m: &Message) {

@@ -27,7 +27,7 @@ pub trait Moderator: Send + Sync {
     fn choose(&self, request: ModeratorRequest) -> BoxStream<'static, Result<String, LlmError>>;
 }
 
-const SYSTEM: &str = "You moderate a voice call between a user and several AI personas with different expertise. \
+const SYSTEM: &str = "You moderate a voice chat between a user and several AI personas with different expertise. \
 Given the personas and the latest messages, decide who should answer the user's last message, and in what order. \
 Include every persona that has something genuinely useful to add from its own expertise; leave out a persona that \
 would only repeat the others or has nothing relevant to say. Put first the persona whose expertise fits best. If the \
@@ -39,7 +39,7 @@ impl ModeratorRequest {
         let personas: Vec<String> = self.personas.iter().map(|(n, r)| format!("- {n}: {r}")).collect();
         let recent: Vec<String> = self.recent.iter().map(|(who, text)| format!("[{who}]: {text}")).collect();
         let prompt = format!(
-            "Personas in the call:\n{}\n\nLatest messages (the last one is the user's):\n{}\n\nWho should answer?",
+            "Personas in the chat:\n{}\n\nLatest messages (the last one is the user's):\n{}\n\nWho should answer?",
             personas.join("\n"),
             recent.join("\n")
         );

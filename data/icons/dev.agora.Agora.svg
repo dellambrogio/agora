@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- Agora: two voices in conversation. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3B2F8F"/>
+      <stop offset="1" stop-color="#127A86"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#bg)"/>
+  <path d="M116 60h72a26 26 0 0 1 26 26v40a26 26 0 0 1-26 26h-2v24l-28-24h-42a26 26 0 0 1-26-26V86a26 26 0 0 1 26-26z" fill="#8FE3D9"/>
+  <path d="M68 100h74a26 26 0 0 1 26 26v42a26 26 0 0 1-26 26H98l-28 24v-24h-2a26 26 0 0 1-26-26v-42a26 26 0 0 1 26-26z" fill="#FFFFFF"/>
+  <g fill="#3B2F8F">
+    <rect x="65" y="139" width="10" height="16" rx="5"/>
+    <rect x="83" y="129" width="10" height="36" rx="5"/>
+    <rect x="101" y="119" width="10" height="56" rx="5"/>
+    <rect x="119" y="131" width="10" height="32" rx="5"/>
+    <rect x="137" y="140" width="10" height="14" rx="5"/>
+  </g>
+</svg>

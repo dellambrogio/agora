@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Agora
+Comment=Voice chats with Claude personas
+Exec=@EXEC@
+Icon=dev.agora.Agora
+Terminal=false
+Categories=Utility;Chat;
+StartupWMClass=dev.agora.Agora

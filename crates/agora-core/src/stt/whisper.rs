@@ -18,7 +18,7 @@ impl WhisperStt {
         let path = model.to_string_lossy().into_owned();
         let ctx = WhisperContext::new_with_params(&path, WhisperContextParameters::default())
             .map_err(|e| SttError::Load { path, reason: e.to_string() })?;
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8) as i32);
+        let threads = crate::stt_threads() as i32;
         Ok(Self { ctx, threads, short_ctx: true })
     }
 }

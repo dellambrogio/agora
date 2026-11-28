@@ -1,4 +1,4 @@
-//! Main window: a "Calls" drawer on the left (hidden during a call) and the call in the middle.
+//! Main window: a "Chats" drawer on the left (hidden during a call) and the call in the middle.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -61,11 +61,11 @@ impl Window {
 
         // Calls drawer.
         let list = gtk::ListBox::builder().css_classes(["navigation-sidebar"]).build();
-        let new_button = gtk::Button::builder().icon_name("list-add-symbolic").tooltip_text("New call").build();
+        let new_button = gtk::Button::builder().icon_name("list-add-symbolic").tooltip_text("New chat").build();
         let gallery_button = gtk::Button::builder().icon_name("view-grid-symbolic").tooltip_text("Persona gallery").build();
         let prefs_button = gtk::Button::builder().icon_name("emblem-system-symbolic").tooltip_text("Preferences").build();
         let side_header = adw::HeaderBar::builder().show_end_title_buttons(false).build();
-        side_header.set_title_widget(Some(&adw::WindowTitle::new("Calls", "")));
+        side_header.set_title_widget(Some(&adw::WindowTitle::new("Chats", "")));
         side_header.pack_start(&new_button);
         side_header.pack_start(&gallery_button);
         side_header.pack_end(&prefs_button);
@@ -74,7 +74,7 @@ impl Window {
         side_view.set_content(Some(&gtk::ScrolledWindow::builder().child(&list).vexpand(true).build()));
 
         // Content.
-        let calls_toggle = gtk::ToggleButton::builder().icon_name("sidebar-show-symbolic").tooltip_text("Calls").active(true).build();
+        let calls_toggle = gtk::ToggleButton::builder().icon_name("sidebar-show-symbolic").tooltip_text("Chats").active(true).build();
         let menu = gtk::gio::Menu::new();
         menu.append(Some("Rename…"), Some("win.rename"));
         menu.append(Some("Delete"), Some("win.delete"));
@@ -237,7 +237,7 @@ impl Window {
     }
 
     fn show_empty(self: &Rc<Self>) {
-        let button = gtk::Button::builder().label("New call").halign(gtk::Align::Center).css_classes(["pill", "suggested-action"]).build();
+        let button = gtk::Button::builder().label("New chat").halign(gtk::Align::Center).css_classes(["pill", "suggested-action"]).build();
         let me = Rc::downgrade(self);
         button.connect_clicked(move |_| {
             if let Some(w) = me.upgrade() {
@@ -255,9 +255,9 @@ impl Window {
         buttons.append(&button);
         buttons.append(&gallery);
         let status = adw::StatusPage::builder()
-            .icon_name("call-start-symbolic")
-            .title("Call an expert")
-            .description("Start a new call with a persona, or rejoin one from the list. Ready-made personas are in the gallery.")
+            .icon_name(crate::ICON_NAME)
+            .title("Talk with an expert")
+            .description("Start a new chat with a persona, or pick up one from the list. Ready-made personas are in the gallery.")
             .child(&buttons)
             .build();
         self.content_view.set_content(Some(&status));
@@ -267,7 +267,7 @@ impl Window {
         self.drawer.set_show_sidebar(true);
     }
 
-    fn show_gallery(self: &Rc<Self>) {
+    pub fn show_gallery(self: &Rc<Self>) {
         gallery_view::show(&self.window, self.core.clone(), || {});
     }
 

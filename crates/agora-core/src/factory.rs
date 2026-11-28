@@ -39,6 +39,16 @@ impl Engines {
     pub fn new(paths: Paths) -> Self {
         Self { paths, stt: Mutex::new(None), tts: Mutex::new(HashMap::new()), pronouncers: Mutex::new(HashMap::new()) }
     }
+
+    /// Drops any engine loaded from model `id` (after the model was deleted or downloaded again).
+    pub fn forget(&self, id: &str) {
+        let mut stt = self.stt.lock().unwrap();
+        if stt.as_ref().is_some_and(|(cid, _)| cid == id) {
+            *stt = None;
+        }
+        self.tts.lock().unwrap().retain(|k, _| !k.ends_with(&format!("/{id}")));
+        self.pronouncers.lock().unwrap().retain(|k, _| !k.ends_with(&format!("/{id}")));
+    }
 }
 
 impl SpeechEngines for Engines {

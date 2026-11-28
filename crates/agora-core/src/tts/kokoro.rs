@@ -40,7 +40,7 @@ pub fn kokoro_voices() -> Vec<Voice> {
 impl KokoroTts {
     pub fn load(dir: &Path) -> Result<Self, TtsError> {
         let file = |name: &str| Some(dir.join(name).to_string_lossy().into_owned());
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8) as i32);
+        let threads = crate::tts_threads() as i32;
         let config = OfflineTtsConfig {
             model: OfflineTtsModelConfig {
                 kokoro: OfflineTtsKokoroModelConfig {
