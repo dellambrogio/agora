@@ -60,15 +60,21 @@ impl ChatRequest {
         Self { model: persona.model, system: system_prompt(persona), messages }
     }
 
-    /// The JSON body: streaming, adaptive thinking at low effort (chat), caching, and server-side refusal fallback.
+    /// The JSON body: streaming, low effort (chat), caching, and server-side refusal fallback. Sonnet answers without
+    /// thinking first (`between_tools`, Sonnet 5.5 only), which roughly halves the wait before the first word; Opus
+    /// can't turn thinking off, so it thinks adaptively.
     pub fn body(&self) -> Value {
+        let thinking = match self.model {
+            LlmModel::Sonnet55 => json!({ "type": "between_tools" }),
+            LlmModel::Opus55 => json!({ "type": "adaptive" }),
+        };
         json!({
             "model": self.model.api_id(),
             "max_tokens": MAX_TOKENS,
             "stream": true,
             "system": self.system,
             "messages": self.messages,
-            "thinking": { "type": "adaptive" },
+            "thinking": thinking,
             "output_config": { "effort": "low" },
             "cache_control": { "type": "ephemeral" },
             "fallbacks": "default",
@@ -114,7 +120,7 @@ mod tests {
         let body = ChatRequest::new(&persona(), &history).body();
         assert_eq!(body["model"], "claude-sonnet-5-5");
         assert_eq!(body["stream"], true);
-        assert_eq!(body["thinking"], json!({ "type": "adaptive" }));
+        assert_eq!(body["thinking"], json!({ "type": "between_tools" }));
         assert_eq!(body["output_config"], json!({ "effort": "low" }));
         assert_eq!(body["cache_control"], json!({ "type": "ephemeral" }));
         assert_eq!(body["fallbacks"], "default");
@@ -145,6 +151,14 @@ mod tests {
         longer.push(msg(6, NewMessage::assistant(1, json!([{ "type": "text", "text": "B." }]), "B.")));
         longer.push(msg(7, NewMessage::user("Q4")));
         assert_eq!(ChatRequest::new(&persona(), &longer).messages[..5], r.messages[..]);
+    }
+
+    #[test]
+    fn opus_thinks_adaptively() {
+        let mut p = persona();
+        p.model = LlmModel::Opus55;
+        let body = ChatRequest::new(&p, &[msg(1, NewMessage::user("Hi"))]).body();
+        assert_eq!(body["thinking"], json!({ "type": "adaptive" }));
     }
 
     #[test]

@@ -9,16 +9,16 @@ use crate::audio::AudioOut;
 use crate::pronounce::Pronouncer;
 use crate::tts::TextToSpeech;
 
-/// Cuts streamed text into sentences. A long first stretch without a sentence end is cut at a comma, so speech can
-/// start sooner.
+/// Cuts streamed text into sentences. The very first piece of a reply is cut at its first comma (once it has a few
+/// words), so the voice can start before the whole first sentence has arrived.
 #[derive(Default)]
 pub struct SentenceSplitter {
     buf: String,
     emitted: usize,
 }
 
-const EARLY_CUT_AFTER: usize = 160;
-const EARLY_CUT_MIN: usize = 40;
+/// The first piece is cut at a comma only after this many bytes, so it isn't a single word.
+const EARLY_CUT_MIN: usize = 20;
 
 impl SentenceSplitter {
     pub fn push(&mut self, delta: &str) -> Vec<String> {
@@ -57,8 +57,9 @@ impl SentenceSplitter {
                 }
             }
         }
-        if self.emitted == 0 && self.buf.len() > EARLY_CUT_AFTER {
-            let cut = self.buf[EARLY_CUT_MIN..].find(", ").map(|p| p + EARLY_CUT_MIN + 2)?;
+        if self.emitted == 0 && self.buf.len() > EARLY_CUT_MIN {
+            let from = (EARLY_CUT_MIN..self.buf.len()).find(|i| self.buf.is_char_boundary(*i))?;
+            let cut = [", ", "; ", " — "].iter().filter_map(|sep| self.buf[from..].find(sep).map(|p| p + from + sep.len())).min()?;
             return Some(cut);
         }
         None
@@ -258,11 +259,12 @@ mod tests {
     }
 
     #[test]
-    fn long_first_stretch_is_cut_at_a_comma() {
+    fn first_piece_is_cut_at_its_first_comma_later_ones_are_not() {
         let mut s = SentenceSplitter::default();
-        let long = format!("{}, {}", "word ".repeat(12).trim(), "more ".repeat(30));
-        let out = s.push(&long);
-        assert_eq!(out, vec![format!("{},", "word ".repeat(12).trim())]);
+        assert!(s.push("Yes, that").is_empty(), "too short to cut");
+        assert_eq!(s.push(" works well, but watch the cost"), vec!["Yes, that works well,"]);
+        assert!(s.push(" of it, and the latency").is_empty(), "only the first piece is cut early");
+        assert_eq!(s.push(". Done"), vec!["but watch the cost of it, and the latency."]);
     }
 
     fn pronouncer() -> Arc<Pronouncer> {
