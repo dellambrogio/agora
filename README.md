@@ -10,15 +10,19 @@ API key.
 **Status:** Linux desktop and Android (Pixel 10 tested), on the same Rust core; one persona or a group of up to four
 per chat.
 
-| | |
-|---|---|
-| ![A group chat on the desktop](docs/screenshots/desktop-chat.png) | ![The persona gallery](docs/screenshots/desktop-gallery.png) |
+## Screenshots
 
-<p>
-  <img src="docs/screenshots/phone-home.png" alt="Chats on Android" width="30%">
-  <img src="docs/screenshots/phone-chat.png" alt="A group chat on Android" width="30%">
-  <img src="docs/screenshots/phone-gallery.png" alt="The gallery on Android" width="30%">
-</p>
+### Desktop (Linux)
+
+| A group chat | The persona gallery |
+|---|---|
+| ![A group chat on the desktop](docs/screenshots/desktop-chat.png) | ![The persona gallery on the desktop](docs/screenshots/desktop-gallery.png) |
+
+### Mobile (Android)
+
+| Chats | A group chat | The persona gallery |
+|---|---|---|
+| <img src="docs/screenshots/phone-home.png" alt="Chats on Android" width="260"> | <img src="docs/screenshots/phone-chat.png" alt="A group chat on Android" width="260"> | <img src="docs/screenshots/phone-gallery.png" alt="The persona gallery on Android" width="260"> |
 
 Screenshots from made-up demo data; `just update-doc` takes them again.
 
