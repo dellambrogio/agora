@@ -1,6 +1,7 @@
 //! The language model: the trait the rest of the core uses, and the Claude implementation.
 
 mod claude;
+pub mod moderator;
 pub mod request;
 pub mod sse;
 
@@ -8,6 +9,7 @@ use futures_util::stream::BoxStream;
 use serde_json::Value;
 
 pub use claude::ClaudeClient;
+pub use moderator::{ClaudeModerator, Moderator, ModeratorRequest};
 pub use request::ChatRequest;
 
 /// A finished reply.

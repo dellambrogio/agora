@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use agora_core::assets::Paths;
 use agora_core::audio::{CpalInput, CpalOutput};
 use agora_core::factory::Engines;
-use agora_core::llm::ClaudeClient;
+use agora_core::llm::{ClaudeClient, ClaudeModerator};
 use agora_core::secrets::{KeyringStore, SecretStore, UnavailableStore};
 use agora_core::session::Services;
 use agora_core::store::Store;
@@ -37,6 +37,7 @@ impl Core {
         let services = Arc::new(Services {
             store: Arc::new(Mutex::new(store)),
             llm: Arc::new(ClaudeClient::new(secrets.clone())),
+            moderator: Arc::new(ClaudeModerator::new(secrets.clone())),
             engines: engines.clone(),
             audio_in: Arc::new(CpalInput::new()),
             audio_out: audio_out.clone(),

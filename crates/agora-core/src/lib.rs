@@ -1,5 +1,6 @@
 //! Agora core: personas, conversations, Claude client, speech and turn logic. No UI code here.
 
+pub mod address;
 pub mod assets;
 pub mod audio;
 pub mod factory;

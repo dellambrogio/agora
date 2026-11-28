@@ -146,6 +146,16 @@ impl Store {
         ids.into_iter().map(|id| self.conversation(id)).collect()
     }
 
+    /// Adds a persona to a conversation, after the others. Adding one that is already in it does nothing.
+    pub fn add_participant(&self, id: ConversationId, persona: PersonaId) -> Result<()> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO participants (conversation_id, persona_id, position)
+             VALUES (?1, ?2, (SELECT COALESCE(MAX(position) + 1, 0) FROM participants WHERE conversation_id = ?1))",
+            params![id, persona],
+        )?;
+        Ok(())
+    }
+
     pub fn rename_conversation(&self, id: ConversationId, title: &str) -> Result<()> {
         self.db.execute("UPDATE conversations SET title = ?2 WHERE id = ?1", params![id, title.trim()])?;
         Ok(())
@@ -362,6 +372,10 @@ mod tests {
         s.append_message(c.id, &NewMessage::assistant(ml.id, json!([]), "a")).unwrap();
         s.append_message(c.id, &NewMessage::assistant(arch.id, json!([]), "b")).unwrap();
         assert_eq!(s.conversation(c.id).unwrap().participants, vec![ml.id, arch.id]);
+        let third = s.create_persona(&PersonaDraft { name: "Therapist".into(), ..ml_expert() }).unwrap();
+        s.add_participant(c.id, third.id).unwrap();
+        s.add_participant(c.id, ml.id).unwrap(); // already in: no change
+        assert_eq!(s.conversation(c.id).unwrap().participants, vec![ml.id, arch.id, third.id]);
         let speakers: Vec<_> = s.messages(c.id).unwrap().iter().map(|m| m.speaker).collect();
         assert_eq!(speakers, vec![None, Some(ml.id), Some(arch.id)]);
     }

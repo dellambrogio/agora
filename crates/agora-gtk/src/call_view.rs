@@ -2,10 +2,11 @@
 //! bottom, and the transcript (with a text field) in a panel on the right.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use agora_core::model::{ConversationId, INTERRUPTED_MARKER, Message, Role};
+use agora_core::model::{ConversationId, INTERRUPTED_MARKER, Message, Persona, PersonaId, Role};
 use agora_core::session::{Session, SessionEvent, TurnState};
 use agora_core::settings::Settings;
 use gtk::glib;
@@ -52,7 +53,9 @@ pub struct CallView {
     pub root: gtk::Widget,
     core: Rc<Core>,
     session: Session,
-    persona_tile: Tile,
+    /// One tile per persona in the call, by id.
+    tiles: RefCell<Vec<(PersonaId, Tile)>>,
+    tile_box: gtk::FlowBox,
     me_tile: Tile,
     transcript: gtk::ListBox,
     scroller: gtk::ScrolledWindow,
@@ -63,9 +66,10 @@ pub struct CallView {
     mute: gtk::ToggleButton,
     transcript_toggle: gtk::ToggleButton,
     panel: adw::OverlaySplitView,
-    persona_name: String,
-    /// The reply being streamed, shown in the transcript as it arrives.
-    pending: RefCell<Option<(gtk::Label, String)>>,
+    /// Names of the personas in the call (and of any that left), by id.
+    names: RefCell<HashMap<PersonaId, String>>,
+    /// Replies being streamed, shown in the transcript as they arrive: persona → (text label, text so far).
+    pending: RefCell<HashMap<PersonaId, (gtk::Label, String)>>,
     /// Push-to-talk is held (button or key).
     held: Cell<bool>,
     /// Called when the conversation changed (title, order) so the call list can refresh.
@@ -73,17 +77,22 @@ pub struct CallView {
 }
 
 impl CallView {
-    pub fn new(core: Rc<Core>, conversation: ConversationId, on_changed: impl Fn() + 'static, on_end: impl Fn() + 'static) -> Rc<Self> {
-        let (persona_name, model, history) = {
+    pub fn new(
+        core: Rc<Core>,
+        conversation: ConversationId,
+        on_changed: impl Fn() + 'static,
+        on_end: impl Fn() + 'static,
+        on_add_person: impl Fn() + 'static,
+    ) -> Rc<Self> {
+        let (call, everyone, history) = {
             let store = core.store();
-            let persona = store
+            let call: Vec<Persona> = store
                 .conversation(conversation)
-                .ok()
-                .and_then(|c| c.participants.first().copied())
-                .and_then(|p| store.persona(p).ok());
-            let name = persona.as_ref().map_or_else(|| "Persona".to_string(), |p| p.name.clone());
-            let model = persona.map_or("", |p| p.model.label());
-            (name, model, store.messages(conversation).unwrap_or_default())
+                .map(|c| c.participants.iter().filter_map(|p| store.persona(*p).ok()).collect())
+                .unwrap_or_default();
+            let everyone: HashMap<PersonaId, String> =
+                store.personas().unwrap_or_default().into_iter().map(|p| (p.id, p.name)).collect();
+            (call, everyone, store.messages(conversation).unwrap_or_default())
         };
 
         // Events from the core arrive on tokio threads; hand them to the GTK main loop.
@@ -96,11 +105,22 @@ impl CallView {
         };
 
         // Stage: the participants.
-        let persona_tile = Tile::new(&persona_name, model);
+        let tile_box = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .homogeneous(true)
+            .max_children_per_line(3)
+            .column_spacing(24)
+            .row_spacing(24)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .vexpand(true)
+            .build();
         let me_tile = Tile::new("You", "push to talk");
-        let tiles = gtk::Box::builder().spacing(24).halign(gtk::Align::Center).valign(gtk::Align::Center).vexpand(true).build();
-        tiles.append(&persona_tile.root);
-        tiles.append(&me_tile.root);
+        let tiles: Vec<(PersonaId, Tile)> = call.iter().map(|p| (p.id, Tile::new(&p.name, p.model.label()))).collect();
+        for (_, t) in &tiles {
+            tile_box.append(&t.root);
+        }
+        tile_box.append(&me_tile.root);
 
         // Call controls.
         let talk = gtk::Button::builder()
@@ -125,8 +145,15 @@ impl CallView {
             .css_classes(["circular", "callbutton", "destructive-action"])
             .build();
         let controls = gtk::Box::builder().spacing(16).halign(gtk::Align::Center).margin_bottom(24).margin_top(12).css_classes(["callbar"]).build();
+        let add_person = gtk::Button::builder()
+            .icon_name("contact-new-symbolic")
+            .tooltip_text("Add a persona to this call")
+            .css_classes(["circular", "callbutton"])
+            .sensitive(call.len() < 4)
+            .build();
         controls.append(&talk);
         controls.append(&mute);
+        controls.append(&add_person);
         controls.append(&transcript_toggle);
         controls.append(&end);
 
@@ -134,7 +161,7 @@ impl CallView {
         // Notices appear over the tiles, not over the call controls.
         let toasts = adw::ToastOverlay::new();
         toasts.set_vexpand(true);
-        toasts.set_child(Some(&tiles));
+        toasts.set_child(Some(&tile_box));
         let stage = gtk::Box::builder().orientation(gtk::Orientation::Vertical).css_classes(["stage"]).build();
         stage.append(&banner);
         stage.append(&toasts);
@@ -168,7 +195,8 @@ impl CallView {
             root: panel.clone().upcast(),
             core,
             session,
-            persona_tile,
+            tiles: RefCell::new(tiles),
+            tile_box,
             me_tile,
             transcript,
             scroller,
@@ -179,8 +207,8 @@ impl CallView {
             mute,
             transcript_toggle,
             panel,
-            persona_name,
-            pending: RefCell::new(None),
+            names: RefCell::new(everyone),
+            pending: RefCell::new(HashMap::new()),
             held: Cell::new(false),
             on_changed: Box::new(on_changed),
         });
@@ -192,6 +220,7 @@ impl CallView {
         view.mute.set_active(muted);
         view.update_mute_icon();
         view.connect(&send, &end, on_end);
+        add_person.connect_clicked(move |_| on_add_person());
 
         let weak = Rc::downgrade(&view);
         glib::spawn_future_local(async move {
@@ -305,21 +334,27 @@ impl CallView {
                 self.add_message(&m);
                 (self.on_changed)();
             }
-            SessionEvent::AssistantDelta(t) => {
+            SessionEvent::AssistantDelta { persona, text: t } => {
                 let mut pending = self.pending.borrow_mut();
-                if pending.is_none() {
-                    let label = self.add_entry(Role::Assistant, "", false);
-                    *pending = Some((label, String::new()));
-                }
-                let (label, text) = pending.as_mut().unwrap();
+                let (label, text) = pending.entry(persona).or_insert_with(|| (self.add_entry(Some(persona), "", false), String::new()));
                 text.push_str(&t);
                 label.set_text(text);
                 drop(pending);
                 self.scroll_to_end();
             }
             SessionEvent::AssistantDone(m) => {
-                self.drop_pending();
-                self.add_message(&m);
+                // Replace the streamed entry in place (a later speaker's entry may already be below it).
+                match m.speaker.and_then(|p| self.pending.borrow_mut().remove(&p)) {
+                    Some((label, _)) => {
+                        label.set_text(display_text(&m));
+                        if m.interrupted
+                            && let Some(header) = label.prev_sibling().and_downcast::<gtk::Label>()
+                        {
+                            header.set_text(&format!("{} · interrupted", header.text()));
+                        }
+                    }
+                    None => self.add_message(&m),
+                }
                 (self.on_changed)();
             }
             SessionEvent::Error { message, retryable } => {
@@ -346,11 +381,21 @@ impl CallView {
     }
 
     fn drop_pending(&self) {
-        if let Some((label, _)) = self.pending.borrow_mut().take()
-            && let Some(row) = label.ancestor(gtk::ListBoxRow::static_type())
-        {
-            self.transcript.remove(&row);
+        for (_, (label, _)) in self.pending.borrow_mut().drain() {
+            if let Some(row) = label.ancestor(gtk::ListBoxRow::static_type()) {
+                self.transcript.remove(&row);
+            }
         }
+    }
+
+    /// Adds a tile for a persona that joined the call.
+    pub fn add_persona(&self, p: &Persona) {
+        self.names.borrow_mut().insert(p.id, p.name.clone());
+        let tile = Tile::new(&p.name, p.model.label());
+        // Before my tile, which stays last.
+        let mine = self.me_tile.root.parent().and_downcast::<gtk::FlowBoxChild>().map_or(-1, |c| c.index());
+        self.tile_box.insert(&tile.root, mine);
+        self.tiles.borrow_mut().push((p.id, tile));
     }
 
     fn toast(&self, text: &str) {
@@ -358,29 +403,37 @@ impl CallView {
     }
 
     fn set_state(&self, s: TurnState) {
-        let (persona, me) = match s {
-            TurnState::Idle => (("", None), ("", None)),
-            TurnState::Recording => (("", None), ("listening…", Some("listening"))),
-            TurnState::Transcribing => (("", None), ("transcribing…", Some("thinking"))),
-            TurnState::Thinking => (("thinking…", Some("thinking")), ("", None)),
-            TurnState::Speaking => (("speaking… press talk to interrupt", Some("speaking")), ("", None)),
+        let me = match s {
+            TurnState::Recording => ("listening…", Some("listening")),
+            TurnState::Transcribing => ("transcribing…", Some("thinking")),
+            _ => ("", None),
         };
-        self.persona_tile.set(persona.0, persona.1);
         self.me_tile.set(me.0, me.1);
+        for (id, tile) in self.tiles.borrow().iter() {
+            match s {
+                TurnState::Choosing => tile.set("…", None),
+                TurnState::Thinking(p) if p == *id => tile.set("thinking…", Some("thinking")),
+                TurnState::Speaking(p) if p == *id => tile.set("speaking… press talk to interrupt", Some("speaking")),
+                _ => tile.set("", None),
+            }
+        }
         if let Some(content) = self.talk.child().and_downcast::<adw::ButtonContent>() {
             content.set_label(if s == TurnState::Recording { "Listening…" } else { "Hold to talk" });
         }
     }
 
     fn add_message(&self, m: &Message) {
-        let text = m.text.strip_suffix(INTERRUPTED_MARKER).map_or(m.text.as_str(), str::trim_end);
-        self.add_entry(m.role, text, m.interrupted);
+        let speaker = if m.role == Role::User { None } else { Some(m.speaker.unwrap_or(-1)) };
+        self.add_entry(speaker, display_text(m), m.interrupted);
     }
 
-    /// Adds a transcript entry ("name" over the text) and returns its text label.
-    fn add_entry(&self, role: Role, text: &str, interrupted: bool) -> gtk::Label {
-        let mine = role == Role::User;
-        let name = if mine { "You" } else { self.persona_name.as_str() };
+    /// Adds a transcript entry (speaker's name over the text; `None` is me) and returns its text label.
+    fn add_entry(&self, speaker: Option<PersonaId>, text: &str, interrupted: bool) -> gtk::Label {
+        let mine = speaker.is_none();
+        let name = match speaker {
+            None => "You".to_string(),
+            Some(p) => self.names.borrow().get(&p).cloned().unwrap_or_else(|| "Someone".into()),
+        };
         let header = gtk::Label::builder()
             .label(if interrupted { format!("{name} · interrupted") } else { name.to_string() })
             .xalign(0.0)
@@ -406,4 +459,9 @@ impl CallView {
         let adj = self.scroller.vadjustment();
         glib::idle_add_local_once(move || adj.set_value(adj.upper()));
     }
+}
+
+/// A message's text without the interrupted marker (shown separately).
+fn display_text(m: &Message) -> &str {
+    m.text.strip_suffix(INTERRUPTED_MARKER).map_or(m.text.as_str(), str::trim_end)
 }

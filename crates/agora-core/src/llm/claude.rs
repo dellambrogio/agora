@@ -11,7 +11,7 @@ use super::{ChatRequest, Completion, LlmClient, LlmError, LlmEvent};
 use crate::secrets::SecretStore;
 
 pub const API_URL: &str = "https://api.anthropic.com/v1/messages";
-const API_VERSION: &str = "2026-10-21";
+pub const API_VERSION: &str = "2026-10-21";
 /// Server-side refusal fallback (`fallbacks: "default"` in the body).
 const BETA: &str = "server-side-fallback-2026-07-01";
 

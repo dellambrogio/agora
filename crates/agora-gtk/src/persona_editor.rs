@@ -13,44 +13,93 @@ use crate::app::Core;
 /// Refills the persona list (set once the list closure exists).
 type Refresh = Rc<dyn Fn()>;
 
-/// Lists personas; picking one calls `on_chosen`. Each row can be edited; "New persona" opens the editor.
-pub fn choose(parent: &adw::ApplicationWindow, core: Rc<Core>, on_chosen: impl Fn(PersonaId) + 'static) {
-    let on_chosen = Rc::new(on_chosen);
-    let dialog = adw::Dialog::builder().title("New call").content_width(460).content_height(520).build();
+/// New call: tick 1–4 personas and start. Each row can be edited; "New persona" opens the editor.
+pub fn choose(parent: &adw::ApplicationWindow, core: Rc<Core>, on_chosen: impl Fn(Vec<PersonaId>) + 'static) {
+    picker(parent, core, "New call", "Start call", 4, Vec::new(), Rc::new(on_chosen));
+}
+
+/// Add person: pick one persona that is not in the call yet.
+pub fn add_one(parent: &adw::ApplicationWindow, core: Rc<Core>, exclude: Vec<PersonaId>, on_chosen: impl Fn(PersonaId) + 'static) {
+    picker(parent, core, "Add person", "Add", 1, exclude, Rc::new(move |ids: Vec<PersonaId>| on_chosen(ids[0])));
+}
+
+fn picker(
+    parent: &adw::ApplicationWindow,
+    core: Rc<Core>,
+    title: &str,
+    action: &str,
+    max: usize,
+    exclude: Vec<PersonaId>,
+    on_chosen: Rc<dyn Fn(Vec<PersonaId>)>,
+) {
+    let dialog = adw::Dialog::builder().title(title).content_width(460).content_height(560).build();
     let list = gtk::ListBox::builder().css_classes(["boxed-list"]).selection_mode(gtk::SelectionMode::None).build();
     let new_button = gtk::Button::builder().label("New persona…").css_classes(["pill"]).halign(gtk::Align::Center).build();
+    let hint = gtk::Label::builder()
+        .label(if max > 1 { "Pick one persona, or up to four for a group call." } else { "Pick who joins the call." })
+        .css_classes(["dim-label"])
+        .build();
     let body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(18).margin_top(12).margin_bottom(24).margin_start(18).margin_end(18).build();
+    body.append(&hint);
     body.append(&list);
     body.append(&new_button);
+    let start = gtk::Button::builder().label(action).css_classes(["suggested-action"]).sensitive(false).build();
+    let header = adw::HeaderBar::new();
+    header.pack_end(&start);
     let view = adw::ToolbarView::new();
-    view.add_top_bar(&adw::HeaderBar::new());
+    view.add_top_bar(&header);
     view.set_content(Some(&gtk::ScrolledWindow::builder().child(&body).vexpand(true).build()));
     dialog.set_child(Some(&view));
 
-    let fill: Rc<dyn Fn()> = {
-        let (list, core, dialog, on_chosen, parent) = (list.clone(), core.clone(), dialog.clone(), on_chosen.clone(), parent.clone());
-        let me: Rc<std::cell::RefCell<Option<Refresh>>> = Rc::default();
-        let me2 = me.clone();
-        let f: Rc<dyn Fn()> = Rc::new(move || {
+    // Ticked personas, in the order they were ticked.
+    let picked: Rc<std::cell::RefCell<Vec<PersonaId>>> = Rc::default();
+    let me: Rc<std::cell::RefCell<Option<Refresh>>> = Rc::default();
+    let fill: Refresh = {
+        let (list, core, parent, me2, picked, start) = (list.clone(), core.clone(), parent.clone(), me.clone(), picked.clone(), start.clone());
+        Rc::new(move || {
             while let Some(row) = list.row_at_index(0) {
                 list.remove(&row);
             }
-            let personas = core.store().personas().unwrap_or_default();
+            let personas: Vec<_> = core.store().personas().unwrap_or_default().into_iter().filter(|p| !exclude.contains(&p.id)).collect();
+            picked.borrow_mut().retain(|id| personas.iter().any(|p| p.id == *id));
+            start.set_sensitive(!picked.borrow().is_empty());
             if personas.is_empty() {
-                list.append(&adw::ActionRow::builder().title("No personas yet").subtitle("Create one: e.g. an ML expert.").build());
+                list.append(&adw::ActionRow::builder().title("No personas to pick").subtitle("Create one: e.g. an ML expert.").build());
             }
+            let mut leader: Option<gtk::CheckButton> = None;
             for p in personas {
+                let check = gtk::CheckButton::builder().valign(gtk::Align::Center).active(picked.borrow().contains(&p.id)).build();
+                if max == 1 {
+                    // Single choice: radio buttons.
+                    match &leader {
+                        Some(l) => check.set_group(Some(l)),
+                        None => leader = Some(check.clone()),
+                    }
+                }
                 let row = adw::ActionRow::builder()
                     .title(glib::markup_escape_text(&p.name))
                     .subtitle(glib::markup_escape_text(p.model.label()))
-                    .activatable(true)
+                    .activatable_widget(&check)
                     .build();
+                row.add_prefix(&check);
                 let edit = gtk::Button::builder().icon_name("document-edit-symbolic").tooltip_text("Edit").valign(gtk::Align::Center).css_classes(["flat"]).build();
                 row.add_suffix(&edit);
-                let (dialog, on_chosen, id) = (dialog.clone(), on_chosen.clone(), p.id);
-                row.connect_activated(move |_| {
-                    dialog.close();
-                    on_chosen(id);
+                let (picked, start, id) = (picked.clone(), start.clone(), p.id);
+                check.connect_toggled(move |c| {
+                    let mut ids = picked.borrow_mut();
+                    if c.is_active() {
+                        if max == 1 {
+                            ids.clear();
+                        } else if ids.len() >= max {
+                            drop(ids);
+                            c.set_active(false); // at most four in a call
+                            return;
+                        }
+                        ids.push(id);
+                    } else {
+                        ids.retain(|x| *x != id);
+                    }
+                    start.set_sensitive(!ids.is_empty());
                 });
                 let (core, parent, refresh) = (core.clone(), parent.clone(), me2.clone());
                 edit.connect_clicked(move |_| {
@@ -63,12 +112,19 @@ pub fn choose(parent: &adw::ApplicationWindow, core: Rc<Core>, on_chosen: impl F
                 });
                 list.append(&row);
             }
-        });
-        *me.borrow_mut() = Some(f.clone());
-        f
+        })
     };
+    *me.borrow_mut() = Some(fill.clone());
     fill();
 
+    let (dlg, picked2) = (dialog.clone(), picked.clone());
+    start.connect_clicked(move |_| {
+        let ids = picked2.borrow().clone();
+        if !ids.is_empty() {
+            dlg.close();
+            on_chosen(ids);
+        }
+    });
     let (parent2, core2, fill2) = (parent.clone(), core.clone(), fill.clone());
     new_button.connect_clicked(move |_| {
         let fill = fill2.clone();

@@ -2,7 +2,7 @@
 //! and keep track of which sentences were actually heard (for interruptions).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 
 use crate::audio::AudioOut;
@@ -114,16 +114,47 @@ impl Shared {
     }
 }
 
+/// Opens once a job has queued all its audio (or stopped), so the next speaker's audio can follow it.
+#[derive(Clone, Default)]
+pub struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+impl Gate {
+    fn open(&self) {
+        *self.0.0.lock().unwrap() = true;
+        self.0.1.notify_all();
+    }
+    fn wait(&self) {
+        let mut open = self.0.0.lock().unwrap();
+        while !*open {
+            open = self.0.1.wait(open).unwrap();
+        }
+    }
+}
+
 /// Speaks one reply. Sentences are synthesized one after another on a worker thread and queued for playback.
 pub struct SpeechJob {
     shared: Arc<Shared>,
     tx: Mutex<Option<mpsc::Sender<usize>>>,
     out: Arc<dyn AudioOut>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    done_queuing: Gate,
 }
 
 impl SpeechJob {
     pub fn start(
+        tts: Arc<dyn TextToSpeech>,
+        speaker: i32,
+        out: Arc<dyn AudioOut>,
+        pronouncer: Arc<Pronouncer>,
+        on_event: impl Fn(SpeechEvent) + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_after(None, tts, speaker, out, pronouncer, on_event)
+    }
+
+    /// Like `start`, but this job's audio is queued only after `previous` has queued all of its own, so the two
+    /// never interleave. Synthesis starts right away.
+    pub fn start_after(
+        previous: Option<Gate>,
         tts: Arc<dyn TextToSpeech>,
         speaker: i32,
         out: Arc<dyn AudioOut>,
@@ -140,46 +171,21 @@ impl SpeechJob {
         });
         let (tx, rx) = mpsc::channel::<usize>();
         let (sh, o) = (shared.clone(), out.clone());
+        let done_queuing = Gate::default();
+        let gate = done_queuing.clone();
         let worker = std::thread::spawn(move || {
-            for i in rx {
-                if sh.cancelled.load(Ordering::SeqCst) {
-                    break;
-                }
-                let text = sh.sentences.lock().unwrap()[i].0.clone();
-                let spoken = pronouncer.speakable(&text);
-                if !spoken.spelled.is_empty() {
-                    (sh.on_event)(SpeechEvent::Spelled(spoken.spelled));
-                }
-                let speech = match tts.synthesize(&spoken.text, speaker) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        (sh.on_event)(SpeechEvent::Error(e.to_string()));
-                        sh.set(i, State::Dropped);
-                        continue;
-                    }
-                };
-                if sh.cancelled.load(Ordering::SeqCst) {
-                    break;
-                }
-                let done_sh = sh.clone();
-                let on_done = Box::new(move |completed: bool| {
-                    done_sh.set(i, if completed { State::Played } else { State::Dropped });
-                });
-                match o.play(speech, on_done) {
-                    Ok(()) => {
-                        if !sh.first_audio.swap(true, Ordering::SeqCst) {
-                            (sh.on_event)(SpeechEvent::FirstAudio);
-                        }
-                    }
-                    Err(e) => {
-                        (sh.on_event)(SpeechEvent::Error(e.to_string()));
-                        sh.set(i, State::Dropped);
-                    }
-                }
-            }
+            run_worker(rx, &sh, &o, &tts, speaker, &pronouncer, previous);
+            gate.open();
         });
-        Self { shared, tx: Mutex::new(Some(tx)), out, worker: Mutex::new(Some(worker)) }
+        Self { shared, tx: Mutex::new(Some(tx)), out, worker: Mutex::new(Some(worker)), done_queuing }
     }
+
+    /// Opens when this job has queued all its audio or was stopped.
+    pub fn gate(&self) -> Gate {
+        self.done_queuing.clone()
+    }
+
+
 
     /// Queues a sentence to be said.
     pub fn say(&self, sentence: String) {
@@ -220,6 +226,60 @@ impl SpeechJob {
     pub fn join(&self) {
         if let Some(w) = self.worker.lock().unwrap().take() {
             let _ = w.join();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_worker(
+    rx: mpsc::Receiver<usize>,
+    sh: &Arc<Shared>,
+    out: &Arc<dyn AudioOut>,
+    tts: &Arc<dyn TextToSpeech>,
+    speaker: i32,
+    pronouncer: &Pronouncer,
+    mut previous: Option<Gate>,
+) {
+    for i in rx {
+        if sh.cancelled.load(Ordering::SeqCst) {
+            break;
+        }
+        let text = sh.sentences.lock().unwrap()[i].0.clone();
+        let spoken = pronouncer.speakable(&text);
+        if !spoken.spelled.is_empty() {
+            (sh.on_event)(SpeechEvent::Spelled(spoken.spelled));
+        }
+        let speech = match tts.synthesize(&spoken.text, speaker) {
+            Ok(s) => s,
+            Err(e) => {
+                (sh.on_event)(SpeechEvent::Error(e.to_string()));
+                sh.set(i, State::Dropped);
+                continue;
+            }
+        };
+        if sh.cancelled.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Some(g) = previous.take() {
+            g.wait(); // the previous speaker's audio goes first
+            if sh.cancelled.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        let done_sh = sh.clone();
+        let on_done = Box::new(move |completed: bool| {
+            done_sh.set(i, if completed { State::Played } else { State::Dropped });
+        });
+        match out.play(speech, on_done) {
+            Ok(()) => {
+                if !sh.first_audio.swap(true, Ordering::SeqCst) {
+                    (sh.on_event)(SpeechEvent::FirstAudio);
+                }
+            }
+            Err(e) => {
+                (sh.on_event)(SpeechEvent::Error(e.to_string()));
+                sh.set(i, State::Dropped);
+            }
         }
     }
 }
@@ -305,6 +365,24 @@ mod tests {
         assert_eq!(job.spoken_text(), "One.");
         assert!(out.stopped());
         assert!(!events.lock().unwrap().contains(&SpeechEvent::AllDone));
+    }
+
+    #[test]
+    fn next_speaker_audio_waits_for_the_previous_one() {
+        let out = Arc::new(FakeAudioOut::default());
+        let first = SpeechJob::start(Arc::new(FakeTts::default()), 0, out.clone(), pronouncer(), |_| {});
+        let second = SpeechJob::start_after(Some(first.gate()), Arc::new(FakeTts::default()), 0, out.clone(), pronouncer(), |_| {});
+        first.say("One.".into());
+        second.say("Three.".into()); // ready early, but must not jump ahead
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(out.queued(), 1, "only the first speaker's audio so far");
+        first.say("Two.".into());
+        first.finish();
+        second.finish();
+        first.join();
+        second.join();
+        out.complete_all();
+        assert_eq!(out.played_texts(), vec!["One.", "Two.", "Three."]);
     }
 
     #[test]

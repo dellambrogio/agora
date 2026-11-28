@@ -216,7 +216,7 @@ pub struct FakeEngines {
     pub tts: Arc<FakeTts>,
 }
 
-const KNOWN: &str = "rank sixteen start small what wait ok sure the a is and of hello";
+const KNOWN: &str = "rank sixteen start small what wait ok sure the a is and of hello take breath then split rewrite one two";
 
 impl SpeechEngines for FakeEngines {
     fn stt(&self, _id: &str) -> Result<Arc<dyn SpeechToText>, EngineError> {
@@ -227,5 +227,33 @@ impl SpeechEngines for FakeEngines {
     }
     fn pronouncer(&self, _voice: &VoiceRef, user_overrides: &str) -> Result<Arc<Pronouncer>, EngineError> {
         Ok(Arc::new(Pronouncer::new(KNOWN.split_whitespace().map(String::from).collect(), user_overrides)))
+    }
+}
+
+// --- moderator ---
+
+use crate::llm::{Moderator, ModeratorRequest};
+
+/// A moderator that names scripted speakers (one script per call) and records its requests.
+#[derive(Default)]
+pub struct FakeModerator {
+    picks: Mutex<VecDeque<Vec<String>>>,
+    pub requests: Mutex<Vec<ModeratorRequest>>,
+}
+
+impl FakeModerator {
+    pub fn script(&self, names: &[&str]) {
+        self.picks.lock().unwrap().push_back(names.iter().map(|n| n.to_string()).collect());
+    }
+    pub fn calls(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+}
+
+impl Moderator for FakeModerator {
+    fn choose(&self, request: ModeratorRequest) -> BoxStream<'static, Result<String, LlmError>> {
+        self.requests.lock().unwrap().push(request);
+        let names = self.picks.lock().unwrap().pop_front().unwrap_or_default();
+        futures_util::stream::iter(names.into_iter().map(Ok)).boxed()
     }
 }

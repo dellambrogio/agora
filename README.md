@@ -7,8 +7,7 @@ cut in at any time.
 Speech recognition and voices run on your machine; only the conversation text goes to the Claude API, with your own
 API key.
 
-**Status:** v1, Linux desktop, one persona per conversation. Android (same core) and conversations with several
-personas are next.
+**Status:** Linux desktop, with one persona or a group of up to four per call. Android (same core) is next.
 
 ## Features
 
@@ -16,6 +15,9 @@ personas are next.
   topic words that help speech recognition.
 - A call-style window: tiles for the persona and you (a ring shows who is talking), a call bar (hold to talk,
   mute, transcript, end call) and the transcript with a text field on the right.
+- Group calls with up to four personas: name someone ("Architect, …", "both of you") and they answer; otherwise
+  each persona with something useful to add takes the floor, in turn, hearing the ones before. A quick Claude Haiku
+  call picks who; the next speaker's answer is prepared while the current one talks. Add people during a call.
 - Push-to-talk: hold **Space** (or **Ctrl+Space** while typing, or the *Hold to talk* button), release to send. Or type.
 - Replies stream in and are spoken sentence by sentence while they are still being written.
 - Interrupt by talking or typing: the voice stops at once and the persona remembers only what you actually heard.

@@ -1,16 +1,21 @@
 //! One open conversation: push-to-talk, typed messages, streaming replies spoken sentence by sentence, interrupting,
-//! mute and retry. All state lives in one task; the UI sends commands and gets events.
+//! mute and retry. A call can have several personas: in each of my turns, the ones I name (or, if I name nobody, the
+//! ones a moderator picks) answer one after another; the next one's reply is prepared while the current one speaks.
+//! All state lives in one task; the UI sends commands and gets events.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
 
+use crate::address;
 use crate::audio::{AudioIn, AudioOut};
 use crate::factory::SpeechEngines;
-use crate::llm::{ChatRequest, Completion, LlmClient, LlmError, LlmEvent};
-use crate::model::{ConversationId, Message, NewMessage, Persona};
+use crate::llm::request::role_summary;
+use crate::llm::{ChatRequest, Completion, LlmClient, LlmError, LlmEvent, Moderator, ModeratorRequest};
+use crate::model::{ConversationId, Message, NewMessage, Persona, PersonaId, Role};
 use crate::settings::Settings;
 use crate::speech::{SentenceSplitter, SpeechEvent, SpeechJob};
 use crate::store::Store;
@@ -20,6 +25,7 @@ use crate::stt;
 pub struct Services {
     pub store: Arc<Mutex<Store>>,
     pub llm: Arc<dyn LlmClient>,
+    pub moderator: Arc<dyn Moderator>,
     pub engines: Arc<dyn SpeechEngines>,
     pub audio_in: Arc<dyn AudioIn>,
     pub audio_out: Arc<dyn AudioOut>,
@@ -32,12 +38,14 @@ pub enum TurnState {
     Idle,
     Recording,
     Transcribing,
-    /// Waiting for Claude's reply (or still generating while muted).
-    Thinking,
-    Speaking,
+    /// Deciding who answers (group calls when I named nobody).
+    Choosing,
+    /// Waiting for this persona's reply (or still generating while muted).
+    Thinking(PersonaId),
+    Speaking(PersonaId),
 }
 
-/// Timings of one turn, from releasing the talk button (or sending a typed message).
+/// Timings of one turn, from releasing the talk button (or sending a typed message), for the first speaker.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Latency {
     pub transcription: Option<Duration>,
@@ -50,9 +58,9 @@ pub enum SessionEvent {
     State(TurnState),
     /// My message, as stored.
     UserMessage(Message),
-    /// More of the persona's reply text.
-    AssistantDelta(String),
-    /// The persona's reply as stored (complete, or cut off by me).
+    /// More of a persona's reply text.
+    AssistantDelta { persona: PersonaId, text: String },
+    /// A persona's reply as stored (complete, or cut off by me).
     AssistantDone(Message),
     Error { message: String, retryable: bool },
     /// Speech recognition heard nothing usable.
@@ -70,10 +78,12 @@ enum Msg {
     SetMuted(bool),
     Retry,
     Transcribed { turn: u64, result: Result<String, String> },
-    LlmDelta { turn: u64, text: String },
-    LlmDone { turn: u64, completion: Completion },
-    LlmFailed { turn: u64, error: LlmError },
-    Speech { turn: u64, event: SpeechEvent },
+    /// The moderator picked a speaker (`Some`) or finished (`None`).
+    Picked { turn: u64, persona: Option<PersonaId> },
+    LlmDelta { turn: u64, reply: usize, text: String },
+    LlmDone { turn: u64, reply: usize, completion: Completion },
+    LlmFailed { turn: u64, reply: usize, error: LlmError },
+    Speech { turn: u64, reply: usize, event: SpeechEvent },
 }
 
 /// Handle to a running session. Dropping it stops the session (and any reply in progress).
@@ -97,7 +107,8 @@ impl Session {
             turn_id: 0,
             state: TurnState::Idle,
             recording: false,
-            reply: None,
+            turn: None,
+            retry: None,
             t0: None,
             latency: Latency::default(),
         };
@@ -126,17 +137,46 @@ impl Session {
     }
 }
 
-/// A reply in progress.
+/// One persona's reply in progress.
 struct Reply {
-    turn: u64,
     persona: Persona,
     task: tokio::task::JoinHandle<()>,
     speech: Option<Arc<SpeechJob>>,
     splitter: SentenceSplitter,
-    /// Text shown so far.
+    /// Text received so far.
     text: String,
     completion: Option<Completion>,
     speech_done: bool,
+    /// Its audio has been queued (it is, or will be next, the one speaking).
+    audible: bool,
+}
+
+/// My current turn: who answers, and the replies under way.
+struct Turn {
+    id: u64,
+    call: Vec<Persona>,
+    /// Stored history when the turn began (ends with my message).
+    history: Vec<Message>,
+    /// Chosen speakers not started yet.
+    queue: VecDeque<PersonaId>,
+    /// The moderator is still naming speakers.
+    choosing: bool,
+    moderator: Option<tokio::task::JoinHandle<()>>,
+    /// Replies by start order; index = reply number. Finished ones become None once stored.
+    replies: Vec<Option<Reply>>,
+    /// Index of the reply whose turn it is to be heard (and stored).
+    front: usize,
+    /// Complete answers given earlier in this turn, for the next speakers' requests.
+    answered: Vec<(PersonaId, String)>,
+}
+
+impl Turn {
+    fn front(&mut self) -> Option<&mut Reply> {
+        self.replies.get_mut(self.front).and_then(Option::as_mut)
+    }
+    fn is_finished(&self) -> bool {
+        !self.choosing && self.queue.is_empty() && self.replies.iter().all(Option::is_none)
+    }
 }
 
 struct Actor {
@@ -144,11 +184,13 @@ struct Actor {
     conversation: ConversationId,
     on_event: Arc<dyn Fn(SessionEvent) + Send + Sync>,
     tx: mpsc::UnboundedSender<Msg>,
-    /// Increases with every recording or reply; messages from older ones are ignored.
+    /// Increases with every recording or turn; messages from older ones are ignored.
     turn_id: u64,
     state: TurnState,
     recording: bool,
-    reply: Option<Reply>,
+    turn: Option<Turn>,
+    /// Speakers still owed an answer after a failed turn: Retry asks them.
+    retry: Option<Vec<PersonaId>>,
     /// When I released the talk button or sent text.
     t0: Option<Instant>,
     latency: Latency,
@@ -160,7 +202,7 @@ impl Actor {
             self.handle(msg);
         }
         // The Session handle was dropped: stop whatever is going on, keeping what was heard.
-        self.interrupt_reply();
+        self.interrupt_turn();
         if self.recording {
             let _ = self.services.audio_in.stop();
         }
@@ -179,7 +221,9 @@ impl Actor {
 
     fn error(&mut self, message: String, retryable: bool) {
         self.emit(SessionEvent::Error { message, retryable });
-        self.set_state(TurnState::Idle);
+        if self.turn.is_none() {
+            self.set_state(TurnState::Idle);
+        }
     }
 
     fn settings(&self) -> Settings {
@@ -195,72 +239,43 @@ impl Actor {
                 if text.is_empty() {
                     return;
                 }
-                self.interrupt_reply();
+                self.interrupt_turn();
                 self.t0 = Some(Instant::now());
                 self.latency = Latency::default();
                 self.submit(&text);
             }
             Msg::Interrupt => {
-                self.interrupt_reply();
+                self.interrupt_turn();
                 self.set_state(TurnState::Idle);
             }
             Msg::SetMuted(m) => self.set_muted(m),
             Msg::Retry => {
-                if self.reply.is_none() && !self.recording {
+                if self.turn.is_none() && !self.recording {
                     self.t0 = Some(Instant::now());
                     self.latency = Latency::default();
-                    self.start_reply();
+                    let speakers = self.retry.take();
+                    self.start_turn(speakers);
                 }
             }
             Msg::Transcribed { turn, result } if turn == self.turn_id => self.transcribed(result),
-            Msg::LlmDelta { turn, text } if self.is_current(turn) => self.delta(&text),
-            Msg::LlmDone { turn, completion } if self.is_current(turn) => {
-                let r = self.reply.as_mut().unwrap();
-                if let Some(rest) = r.splitter.finish()
-                    && let Some(s) = &r.speech
-                {
-                    s.say(rest);
-                }
-                if let Some(s) = &r.speech {
-                    s.finish();
-                }
-                r.completion = Some(completion);
-                self.try_complete();
-            }
-            Msg::LlmFailed { turn, error } if self.is_current(turn) => {
-                // Nothing of a failed reply is stored; my message stays, so "retry" can ask again.
-                let r = self.reply.take().unwrap();
-                if let Some(s) = &r.speech {
-                    s.interrupt();
-                }
-                self.error(error.to_string(), error.retryable());
-            }
-            Msg::Speech { turn, event } if self.is_current(turn) => match event {
-                SpeechEvent::FirstAudio => {
-                    self.latency.first_audio = self.t0.map(|t| t.elapsed());
-                    self.set_state(TurnState::Speaking);
-                    self.report_latency();
-                }
-                SpeechEvent::AllDone => {
-                    self.reply.as_mut().unwrap().speech_done = true;
-                    self.try_complete();
-                }
-                SpeechEvent::Spelled(words) => self.emit(SessionEvent::Spelled(words)),
-                SpeechEvent::Error(e) => self.emit(SessionEvent::Error { message: e, retryable: false }),
-            },
+            Msg::Picked { turn, persona } if self.is_current(turn) => self.picked(persona),
+            Msg::LlmDelta { turn, reply, text } if self.is_current(turn) => self.delta(reply, &text),
+            Msg::LlmDone { turn, reply, completion } if self.is_current(turn) => self.reply_done(reply, completion),
+            Msg::LlmFailed { turn, reply, error } if self.is_current(turn) => self.reply_failed(reply, error),
+            Msg::Speech { turn, reply, event } if self.is_current(turn) => self.speech_event(reply, event),
             _ => {} // from an older turn
         }
     }
 
     fn is_current(&self, turn: u64) -> bool {
-        self.reply.as_ref().is_some_and(|r| r.turn == turn)
+        self.turn.as_ref().is_some_and(|t| t.id == turn)
     }
 
     fn talk_pressed(&mut self) {
         if self.recording {
             return;
         }
-        self.interrupt_reply();
+        self.interrupt_turn();
         self.turn_id += 1; // a transcription still running for an earlier recording is now stale
         let audio_in = self.services.audio_in.clone();
         match tokio::task::block_in_place(|| audio_in.start()) {
@@ -295,7 +310,9 @@ impl Actor {
             Ok(e) => e,
             Err(e) => return self.error(e.to_string(), false),
         };
-        let hint = self.persona().map(|p| stt::hint_from_topic_words(&p.topic_words)).unwrap_or_default();
+        let hint = stt::hint_from_topic_words(
+            &self.call().iter().map(|p| p.topic_words.as_str()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(", "),
+        );
         let (tx, turn) = (self.tx.clone(), self.turn_id);
         tokio::task::spawn_blocking(move || {
             let result = engine.transcribe(&audio, &hint).map_err(|e| e.to_string());
@@ -315,72 +332,181 @@ impl Actor {
         }
     }
 
-    fn persona(&self) -> Option<Persona> {
+    /// The personas in this call, in order.
+    fn call(&self) -> Vec<Persona> {
         let store = self.services.store.lock().unwrap();
-        let conv = store.conversation(self.conversation).ok()?;
-        store.persona(*conv.participants.first()?).ok()
+        let Ok(conv) = store.conversation(self.conversation) else { return Vec::new() };
+        conv.participants.iter().filter_map(|p| store.persona(*p).ok()).collect()
     }
 
-    /// Stores my message and asks for a reply.
+    /// Stores my message and starts a turn.
     fn submit(&mut self, text: &str) {
+        self.retry = None;
         let stored = self.services.store.lock().unwrap().append_message(self.conversation, &NewMessage::user(text));
         match stored {
             Ok(m) => {
                 self.emit(SessionEvent::UserMessage(m));
-                self.start_reply();
+                self.start_turn(None);
             }
             Err(e) => self.error(e.to_string(), false),
         }
     }
 
-    fn start_reply(&mut self) {
-        let Some(persona) = self.persona() else { return self.error("This conversation has no persona.".into(), false) };
+    /// Decides who answers my last message (`speakers` given: exactly them) and starts the first reply.
+    fn start_turn(&mut self, speakers: Option<Vec<PersonaId>>) {
+        let call = self.call();
+        if call.is_empty() {
+            return self.error("This conversation has no persona.".into(), false);
+        }
         let history = self.services.store.lock().unwrap().messages(self.conversation);
         let history = match history {
             Ok(h) => h,
             Err(e) => return self.error(e.to_string(), false),
         };
         self.turn_id += 1;
-        let turn = self.turn_id;
-        let settings = self.settings();
-        let speech = if settings.muted { None } else { self.speech_job(&persona, &settings, turn) };
+        let last_mine = history.iter().rev().find(|m| m.role == Role::User).map(|m| m.text.clone()).unwrap_or_default();
+        let named = if call.len() > 1 { address::addressed(&last_mine, &call) } else { Vec::new() };
+        let mut turn = Turn {
+            id: self.turn_id,
+            call: call.clone(),
+            history,
+            queue: VecDeque::new(),
+            choosing: false,
+            moderator: None,
+            replies: Vec::new(),
+            front: 0,
+            answered: Vec::new(),
+        };
+        match speakers {
+            Some(s) if !s.is_empty() => turn.queue.extend(s),
+            _ if call.len() == 1 => turn.queue.push_back(call[0].id),
+            _ if !named.is_empty() => turn.queue.extend(named),
+            _ => {
+                turn.choosing = true;
+                turn.moderator = Some(self.spawn_moderator(&turn));
+            }
+        }
+        let choosing = turn.choosing;
+        self.turn = Some(turn);
+        if choosing {
+            self.set_state(TurnState::Choosing);
+        }
+        self.start_next();
+    }
 
-        let mut stream = self.services.llm.stream(ChatRequest::new(&persona, &history));
+    fn spawn_moderator(&self, turn: &Turn) -> tokio::task::JoinHandle<()> {
+        let name_of = |id: Option<PersonaId>| match id {
+            None => "User".to_string(),
+            Some(id) => turn.call.iter().find(|p| p.id == id).map_or_else(|| "Someone".into(), |p| p.name.clone()),
+        };
+        let recent = turn
+            .history
+            .iter()
+            .rev()
+            .take(6)
+            .rev()
+            .map(|m| (name_of(if m.role == Role::User { None } else { m.speaker }), m.text.clone()))
+            .collect();
+        let request = ModeratorRequest { personas: turn.call.iter().map(|p| (p.name.clone(), role_summary(p))).collect(), recent };
+        let ids: Vec<(String, PersonaId)> = turn.call.iter().map(|p| (p.name.clone(), p.id)).collect();
+        let mut names = self.services.moderator.choose(request);
+        let (tx, id) = (self.tx.clone(), turn.id);
+        tokio::spawn(async move {
+            while let Some(Ok(name)) = names.next().await {
+                if let Some((_, pid)) = ids.iter().find(|(n, _)| *n == name) {
+                    let _ = tx.send(Msg::Picked { turn: id, persona: Some(*pid) });
+                }
+            }
+            let _ = tx.send(Msg::Picked { turn: id, persona: None });
+        })
+    }
+
+    fn picked(&mut self, persona: Option<PersonaId>) {
+        let t = self.turn.as_mut().unwrap();
+        match persona {
+            Some(p) => {
+                let already = t.queue.contains(&p) || t.replies.iter().flatten().any(|r| r.persona.id == p) || t.answered.iter().any(|(a, _)| *a == p);
+                if !already {
+                    t.queue.push_back(p);
+                }
+            }
+            None => {
+                t.choosing = false;
+                t.moderator = None;
+                // Never nobody: the first persona answers if the moderator picked none (or failed).
+                if t.replies.is_empty() && t.queue.is_empty() {
+                    let first = t.call[0].id;
+                    t.queue.push_back(first);
+                }
+            }
+        }
+        self.start_next();
+        self.finish_turn_if_done();
+    }
+
+    /// Starts the next queued speaker if nobody is generating: the first one at once, later ones as soon as the
+    /// previous reply's text is complete (it may still be speaking).
+    fn start_next(&mut self) {
+        let Some(t) = self.turn.as_mut() else { return };
+        let busy = t.replies.iter().flatten().any(|r| r.completion.is_none());
+        if busy {
+            return;
+        }
+        let Some(pid) = t.queue.pop_front() else { return };
+        let Some(persona) = t.call.iter().find(|p| p.id == pid).cloned() else { return self.start_next() };
+        let index = t.replies.len();
+        let turn = t.id;
+        let request = ChatRequest::for_call(&persona, &t.call, &t.history, &t.answered);
+        let previous_gate = t.replies.iter().rev().flatten().find_map(|r| r.speech.as_ref().map(|s| s.gate()));
+        let settings = self.settings();
+        let speech = if settings.muted { None } else { self.speech_job(&persona, &settings, turn, index, previous_gate) };
+
+        let mut stream = self.services.llm.stream(request);
         let tx = self.tx.clone();
         let task = tokio::spawn(async move {
             while let Some(ev) = stream.next().await {
                 let msg = match ev {
-                    Ok(LlmEvent::TextDelta(text)) => Msg::LlmDelta { turn, text },
-                    Ok(LlmEvent::Done(completion)) => Msg::LlmDone { turn, completion },
-                    Err(error) => Msg::LlmFailed { turn, error },
+                    Ok(LlmEvent::TextDelta(text)) => Msg::LlmDelta { turn, reply: index, text },
+                    Ok(LlmEvent::Done(completion)) => Msg::LlmDone { turn, reply: index, completion },
+                    Err(error) => Msg::LlmFailed { turn, reply: index, error },
                 };
                 if tx.send(msg).is_err() {
                     return;
                 }
             }
         });
-        self.reply = Some(Reply {
-            turn,
-            persona,
+        let t = self.turn.as_mut().unwrap();
+        t.replies.push(Some(Reply {
+            persona: persona.clone(),
             task,
             speech,
             splitter: SentenceSplitter::default(),
             text: String::new(),
             completion: None,
             speech_done: false,
-        });
-        self.set_state(TurnState::Thinking);
+            audible: false,
+        }));
+        if index == t.front {
+            self.set_state(TurnState::Thinking(persona.id));
+        }
     }
 
-    /// A speech job for this reply, or None (text only) if the voice can't be loaded.
-    fn speech_job(&mut self, persona: &Persona, settings: &Settings, turn: u64) -> Option<Arc<SpeechJob>> {
+    /// A speech job for a reply, or None (text only) if the voice can't be loaded.
+    fn speech_job(
+        &mut self,
+        persona: &Persona,
+        settings: &Settings,
+        turn: u64,
+        reply: usize,
+        after: Option<crate::speech::Gate>,
+    ) -> Option<Arc<SpeechJob>> {
         let engines = &self.services.engines;
         let loaded = engines.tts(&persona.voice).and_then(|tts| Ok((tts, engines.pronouncer(&persona.voice, &settings.pronunciations)?)));
         match loaded {
             Ok((tts, pron)) => {
                 let tx = self.tx.clone();
-                Some(Arc::new(SpeechJob::start(tts, persona.voice.speaker, self.services.audio_out.clone(), pron, move |event| {
-                    let _ = tx.send(Msg::Speech { turn, event });
+                Some(Arc::new(SpeechJob::start_after(after, tts, persona.voice.speaker, self.services.audio_out.clone(), pron, move |event| {
+                    let _ = tx.send(Msg::Speech { turn, reply, event });
                 })))
             }
             Err(e) => {
@@ -390,11 +516,15 @@ impl Actor {
         }
     }
 
-    fn delta(&mut self, text: &str) {
-        if self.latency.first_text.is_none() {
+    fn reply_mut(&mut self, index: usize) -> Option<&mut Reply> {
+        self.turn.as_mut()?.replies.get_mut(index)?.as_mut()
+    }
+
+    fn delta(&mut self, index: usize, text: &str) {
+        if index == 0 && self.latency.first_text.is_none() {
             self.latency.first_text = self.t0.map(|t| t.elapsed());
         }
-        let r = self.reply.as_mut().unwrap();
+        let Some(r) = self.reply_mut(index) else { return };
         r.text.push_str(text);
         let sentences = r.splitter.push(text);
         if let Some(s) = &r.speech {
@@ -402,50 +532,146 @@ impl Actor {
                 s.say(sentence);
             }
         }
-        self.emit(SessionEvent::AssistantDelta(text.into()));
+        let persona = r.persona.id;
+        self.emit(SessionEvent::AssistantDelta { persona, text: text.into() });
     }
 
-    /// Stores the reply once it is complete and fully spoken (or not being spoken).
-    fn try_complete(&mut self) {
-        let Some(r) = &self.reply else { return };
-        let spoken_or_silent = r.speech.is_none() || r.speech_done;
-        if r.completion.is_none() || !spoken_or_silent {
-            return;
+    fn reply_done(&mut self, index: usize, completion: Completion) {
+        let Some(r) = self.reply_mut(index) else { return };
+        if let Some(rest) = r.splitter.finish()
+            && let Some(s) = &r.speech
+        {
+            s.say(rest);
         }
-        let r = self.reply.take().unwrap();
-        let c = r.completion.unwrap();
-        if r.speech.is_none() {
-            self.report_latency(); // muted: no audio, report the text timings
+        if let Some(s) = &r.speech {
+            s.finish();
         }
-        let stored =
-            self.services.store.lock().unwrap().append_message(self.conversation, &NewMessage::assistant(r.persona.id, c.content, &c.text));
-        match stored {
-            Ok(m) => {
-                self.emit(SessionEvent::AssistantDone(m));
-                self.set_state(TurnState::Idle);
-            }
-            Err(e) => self.error(e.to_string(), false),
-        }
+        let answer = (r.persona.id, completion.text.clone());
+        r.completion = Some(completion);
+        self.turn.as_mut().unwrap().answered.push(answer);
+        self.start_next();
+        self.complete_front();
     }
 
-    /// Cuts off the reply in progress: stops audio and the request, and stores only what I heard.
-    fn interrupt_reply(&mut self) {
-        let Some(r) = self.reply.take() else { return };
-        r.task.abort(); // drops the stream, which closes the connection
-        let heard = match &r.speech {
-            Some(s) => {
+    fn reply_failed(&mut self, index: usize, error: LlmError) {
+        // Nothing of a failed reply is stored. The turn stops as if I had interrupted it (what I heard of the reply
+        // being spoken is kept); Retry asks the failed speaker and the ones after it.
+        let t = self.turn.as_mut().unwrap();
+        let mut owed: Vec<PersonaId> = t.replies.iter().skip(index).flatten().map(|r| r.persona.id).collect();
+        owed.extend(t.queue.iter().copied());
+        if let Some(Some(r)) = t.replies.get_mut(index) {
+            r.task.abort();
+            if let Some(s) = &r.speech {
                 s.interrupt();
-                s.spoken_text()
             }
-            None => r.text.clone(), // muted: what I read is what I got
-        };
-        if heard.trim().is_empty() {
-            return; // nothing reached me: store nothing
         }
-        let stored =
-            self.services.store.lock().unwrap().append_message(self.conversation, &NewMessage::interrupted(r.persona.id, &heard));
-        if let Ok(m) = stored {
-            self.emit(SessionEvent::AssistantDone(m));
+        t.replies[index] = None; // so its partial text isn't stored as heard
+        self.interrupt_turn();
+        self.retry = Some(owed);
+        self.error(error.to_string(), error.retryable());
+    }
+
+    fn speech_event(&mut self, index: usize, event: SpeechEvent) {
+        match event {
+            SpeechEvent::FirstAudio => {
+                if index == 0 {
+                    self.latency.first_audio = self.t0.map(|t| t.elapsed());
+                    self.report_latency();
+                }
+                let Some(r) = self.reply_mut(index) else { return };
+                r.audible = true;
+                let p = r.persona.id;
+                if self.turn.as_ref().is_some_and(|t| t.front == index) {
+                    self.set_state(TurnState::Speaking(p));
+                }
+            }
+            SpeechEvent::AllDone => {
+                if let Some(r) = self.reply_mut(index) {
+                    r.speech_done = true;
+                }
+                self.complete_front();
+            }
+            SpeechEvent::Spelled(words) => self.emit(SessionEvent::Spelled(words)),
+            SpeechEvent::Error(e) => self.emit(SessionEvent::Error { message: e, retryable: false }),
+        }
+    }
+
+    /// Stores replies in speaking order once each is complete and fully spoken (or not being spoken).
+    fn complete_front(&mut self) {
+        loop {
+            let Some(t) = self.turn.as_mut() else { return };
+            let Some(r) = t.front() else { break };
+            if r.completion.is_none() || !(r.speech.is_none() || r.speech_done) {
+                break;
+            }
+            let r = t.replies[t.front].take().unwrap();
+            t.front += 1;
+            let first = t.front == 1;
+            let c = r.completion.unwrap();
+            if first && r.speech.is_none() {
+                self.report_latency(); // muted: no audio, report the text timings
+            }
+            let stored = self
+                .services
+                .store
+                .lock()
+                .unwrap()
+                .append_message(self.conversation, &NewMessage::assistant(r.persona.id, c.content, &c.text));
+            match stored {
+                Ok(m) => self.emit(SessionEvent::AssistantDone(m)),
+                Err(e) => self.emit(SessionEvent::Error { message: e.to_string(), retryable: false }),
+            }
+            // The next reply in line is now the one being heard (or prepared).
+            if let Some(next) = self.turn.as_mut().and_then(Turn::front) {
+                let (p, audible) = (next.persona.id, next.audible);
+                self.set_state(if audible { TurnState::Speaking(p) } else { TurnState::Thinking(p) });
+            }
+        }
+        self.finish_turn_if_done();
+    }
+
+    fn finish_turn_if_done(&mut self) {
+        if self.turn.as_ref().is_some_and(Turn::is_finished) {
+            self.turn = None;
+            self.set_state(TurnState::Idle);
+        } else if let Some(t) = &self.turn
+            && t.replies.iter().all(Option::is_none)
+            && t.choosing
+        {
+            self.set_state(TurnState::Choosing);
+        }
+    }
+
+    /// Cuts off the turn: stops audio and requests; stores what I heard of the reply being spoken, nothing of the
+    /// ones still waiting.
+    fn interrupt_turn(&mut self) {
+        let Some(mut t) = self.turn.take() else { return };
+        if let Some(m) = t.moderator.take() {
+            m.abort();
+        }
+        let front = t.front;
+        for (i, slot) in t.replies.iter_mut().enumerate() {
+            let Some(r) = slot.take() else { continue };
+            r.task.abort(); // drops the stream, which closes the connection
+            let heard = match &r.speech {
+                Some(s) => {
+                    s.interrupt();
+                    s.spoken_text()
+                }
+                None => r.text.clone(), // muted: what I read is what I got
+            };
+            if i != front || heard.trim().is_empty() {
+                continue; // nothing of it reached me: store nothing
+            }
+            let stored = self
+                .services
+                .store
+                .lock()
+                .unwrap()
+                .append_message(self.conversation, &NewMessage::interrupted(r.persona.id, &heard));
+            if let Ok(m) = stored {
+                self.emit(SessionEvent::AssistantDone(m));
+            }
         }
     }
 
@@ -456,15 +682,26 @@ impl Actor {
             s.muted = muted;
             let _ = s.save(&store);
         }
-        if muted && let Some(r) = self.reply.as_mut() {
-            // Keep the text coming, stop the voice; the reply will be stored in full.
-            if let Some(s) = r.speech.take() {
-                s.interrupt();
-            }
-            self.state = TurnState::Thinking;
-            self.emit(SessionEvent::State(TurnState::Thinking));
-            self.try_complete();
+        if !muted {
+            return;
         }
+        let Some(t) = self.turn.as_mut() else { return };
+        // Keep the text coming, stop the voices; replies will be stored in full.
+        let mut front = None;
+        for (i, r) in t.replies.iter_mut().enumerate() {
+            if let Some(r) = r
+                && let Some(s) = r.speech.take()
+            {
+                s.interrupt();
+                if i == t.front {
+                    front = Some(r.persona.id);
+                }
+            }
+        }
+        if let Some(p) = front {
+            self.set_state(TurnState::Thinking(p));
+        }
+        self.complete_front();
     }
 
     fn report_latency(&self) {

@@ -5,7 +5,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::*;
-use crate::fakes::{FakeAudioIn, FakeAudioOut, FakeEngines, FakeLlm, Step};
+use crate::fakes::{FakeAudioIn, FakeAudioOut, FakeEngines, FakeLlm, FakeModerator, Step};
 use crate::llm::LlmError;
 use crate::model::{PersonaDraft, Role};
 use crate::settings::Settings;
@@ -17,6 +17,7 @@ const T: i64 = -14_182_940_000;
 struct Rig {
     store: Arc<Mutex<Store>>,
     llm: Arc<FakeLlm>,
+    moderator: Arc<FakeModerator>,
     engines: Arc<FakeEngines>,
     mic: Arc<FakeAudioIn>,
     out: Arc<FakeAudioOut>,
@@ -26,17 +27,29 @@ struct Rig {
 }
 
 fn rig() -> Rig {
+    group(&["ML expert"])
+}
+
+/// A call with these personas (the first gets topic words).
+fn group(names: &[&str]) -> Rig {
     let store = Store::in_memory(|| T).unwrap();
-    let p = store
-        .create_persona(&PersonaDraft { name: "ML expert".into(), topic_words: "LoRA, PyTorch".into(), ..Default::default() })
-        .unwrap();
-    let conversation = store.create_conversation(&[p.id]).unwrap().id;
+    let ids: Vec<i64> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let topic_words = if i == 0 { "LoRA, PyTorch".into() } else { String::new() };
+            store.create_persona(&PersonaDraft { name: (*n).into(), system_prompt: format!("You are the {n}."), topic_words, ..Default::default() }).unwrap().id
+        })
+        .collect();
+    let conversation = store.create_conversation(&ids).unwrap().id;
     let store = Arc::new(Mutex::new(store));
     let (llm, engines) = (Arc::new(FakeLlm::default()), Arc::new(FakeEngines::default()));
+    let moderator = Arc::new(FakeModerator::default());
     let (mic, out) = (Arc::new(FakeAudioIn::default()), Arc::new(FakeAudioOut::default()));
     let services = Arc::new(Services {
         store: store.clone(),
         llm: llm.clone(),
+        moderator: moderator.clone(),
         engines: engines.clone(),
         audio_in: mic.clone(),
         audio_out: out.clone(),
@@ -46,7 +59,7 @@ fn rig() -> Rig {
     let session = Session::start(services, conversation, move |e| {
         let _ = tx.send(e);
     });
-    Rig { store, llm, engines, mic, out, session, events, conversation }
+    Rig { store, llm, moderator, engines, mic, out, session, events, conversation }
 }
 
 impl Rig {
@@ -88,6 +101,10 @@ impl Rig {
         *self.mic.next_recording.lock().unwrap() = (0..16_000).map(|i| 0.1 * (i as f32 * 0.05).sin()).collect();
         self.session.talk_pressed();
         self.session.talk_released();
+    }
+
+    fn speakers(&self) -> Vec<Option<i64>> {
+        self.store.lock().unwrap().messages(self.conversation).unwrap().into_iter().map(|m| m.speaker).collect()
     }
 
     fn messages(&self) -> Vec<(Role, String)> {
@@ -171,7 +188,7 @@ async fn interrupt_before_anything_was_said_stores_nothing() {
     let mut r = rig();
     r.llm.script(vec![Step::Hold]);
     r.session.send_text("What rank?");
-    r.wait("thinking", |e| *e == SessionEvent::State(TurnState::Thinking)).await;
+    r.wait("thinking", |e| matches!(e, SessionEvent::State(TurnState::Thinking(_)))).await;
     r.session.interrupt();
     r.wait("idle", |e| *e == SessionEvent::State(TurnState::Idle)).await;
     assert_eq!(r.messages(), vec![(Role::User, "What rank?".into())]);
@@ -198,7 +215,7 @@ async fn muting_mid_reply_stops_the_voice_and_keeps_the_text() {
     r.session.send_text("What rank?");
     r.wait_queued(1).await;
     r.session.set_muted(true);
-    r.wait("thinking", |e| *e == SessionEvent::State(TurnState::Thinking)).await;
+    r.wait("thinking", |e| matches!(e, SessionEvent::State(TurnState::Thinking(_)))).await;
     r.llm.release();
     assert_eq!(r.wait_done().await.text, "Rank sixteen. Start small.");
     assert!(r.out.stopped());
@@ -242,4 +259,108 @@ async fn silence_or_a_tap_is_not_sent() {
     r.wait("nothing heard", |e| *e == SessionEvent::NothingHeard).await;
     assert!(r.messages().is_empty());
     assert_eq!(r.llm.request_count(), 0);
+}
+
+// --- group calls ---
+
+#[tokio::test(flavor = "multi_thread")]
+async fn named_persona_answers_alone_without_a_moderator() {
+    let mut r = group(&["Architect", "Therapist"]);
+    r.llm.script(reply(&["Breathe slowly."]));
+    r.session.send_text("Therapist, how do I calm down?");
+    r.wait_queued(1).await;
+    r.out.complete_all();
+    assert_eq!(r.wait_done().await.speaker, Some(2));
+    r.wait("idle", |e| *e == SessionEvent::State(TurnState::Idle)).await;
+    assert_eq!(r.moderator.calls(), 0);
+    assert_eq!(r.llm.request_count(), 1);
+    assert!(r.llm.requests.lock().unwrap()[0].system.starts_with("You are the Therapist."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moderator_picks_speakers_who_answer_in_turn_and_hear_each_other() {
+    let mut r = group(&["Architect", "Therapist"]);
+    r.moderator.script(&["Therapist", "Architect"]);
+    r.llm.script(reply(&["Take a breath. "]));
+    r.llm.script(reply(&["Then split the rewrite."]));
+    r.session.send_text("I'm stressed about the rewrite.");
+    r.wait("choosing", |e| *e == SessionEvent::State(TurnState::Choosing)).await;
+
+    // The architect's reply is prepared while the therapist is still speaking, after the therapist's text.
+    r.wait_queued(2).await;
+    assert_eq!(r.out.played_texts(), Vec::<String>::new());
+    let reqs = r.llm.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    let last = reqs[1].messages.last().unwrap()["content"].clone();
+    assert_eq!(last, json!([{ "type": "text", "text": "[User]: I'm stressed about the rewrite." }, { "type": "text", "text": "[Therapist]: Take a breath. " }]));
+    assert!(reqs[1].system.contains("You are Architect, in a group voice call"));
+
+    r.out.complete_next();
+    assert_eq!(r.wait_done().await.speaker, Some(2));
+    r.wait("architect speaking", |e| *e == SessionEvent::State(TurnState::Speaking(1))).await;
+    r.out.complete_next();
+    assert_eq!(r.wait_done().await.speaker, Some(1));
+    r.wait("idle", |e| *e == SessionEvent::State(TurnState::Idle)).await;
+    assert_eq!(r.out.played_texts(), vec!["Take a breath.", "Then split the rewrite."]);
+    assert_eq!(r.speakers(), vec![None, Some(2), Some(1)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moderator_naming_nobody_falls_back_to_the_first_persona() {
+    let mut r = group(&["Architect", "Therapist"]);
+    r.moderator.script(&[]);
+    r.llm.script(reply(&["Hello."]));
+    r.session.send_text("Hi");
+    r.wait_queued(1).await;
+    r.out.complete_all();
+    assert_eq!(r.wait_done().await.speaker, Some(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupting_the_first_speaker_cancels_the_waiting_one() {
+    let mut r = group(&["Architect", "Therapist"]);
+    r.llm.script(reply(&["One. ", "Two."]));
+    r.llm.script(vec![Step::Text("Never heard. "), Step::Hold]);
+    r.session.send_text("Both of you, quick thoughts?");
+    r.wait_queued(2).await;
+    r.out.complete_next(); // "One." heard
+    while r.llm.request_count() < 2 {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    r.llm.script(reply(&["Ok."]));
+    r.session.send_text("Architect, stop.");
+    let done = r.wait_done().await;
+    assert_eq!((done.speaker, done.text.as_str()), (Some(1), "One. [interrupted by user]"));
+    r.wait("my message", |e| matches!(e, SessionEvent::UserMessage(m) if m.text == "Architect, stop.")).await;
+    let texts: Vec<String> = r.messages().into_iter().map(|(_, t)| t).collect();
+    assert!(!texts.iter().any(|t| t.contains("Never heard")), "{texts:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn added_persona_takes_part_from_the_next_turn() {
+    let mut r = group(&["Architect"]);
+    let ther = r.store.lock().unwrap().create_persona(&PersonaDraft { name: "Therapist".into(), ..Default::default() }).unwrap();
+    r.store.lock().unwrap().add_participant(r.conversation, ther.id).unwrap();
+    r.llm.script(reply(&["Hi."]));
+    r.session.send_text("Therapist, are you there?");
+    r.wait_queued(1).await;
+    r.out.complete_all();
+    assert_eq!(r.wait_done().await.speaker, Some(ther.id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failing_speaker_stops_the_turn_and_retry_asks_again() {
+    let mut r = group(&["Architect", "Therapist"]);
+    r.llm.script(vec![Step::Fail(LlmError::Overloaded)]);
+    r.session.send_text("Everyone: thoughts?");
+    let e = r.wait("error", |e| matches!(e, SessionEvent::Error { .. })).await;
+    assert!(matches!(e, SessionEvent::Error { retryable: true, .. }));
+    r.llm.script(reply(&["A."]));
+    r.llm.script(reply(&["T."]));
+    r.session.retry();
+    r.wait_queued(2).await;
+    r.out.complete_all();
+    r.wait_done().await;
+    r.wait_done().await;
+    assert_eq!(r.speakers(), vec![None, Some(1), Some(2)]);
 }

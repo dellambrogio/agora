@@ -205,7 +205,7 @@ impl Window {
             let convs = store.conversations().unwrap_or_default();
             let names: Vec<String> = convs
                 .iter()
-                .map(|c| c.participants.first().and_then(|p| store.persona(*p).ok()).map_or_else(String::new, |p| p.name))
+                .map(|c| c.participants.iter().filter_map(|p| store.persona(*p).ok()).map(|p| p.name).collect::<Vec<_>>().join(", "))
                 .collect();
             (convs, names)
         };
@@ -251,9 +251,9 @@ impl Window {
 
     fn new_call(self: &Rc<Self>) {
         let me = Rc::downgrade(self);
-        persona_editor::choose(&self.window, self.core.clone(), move |persona| {
+        persona_editor::choose(&self.window, self.core.clone(), move |personas| {
             let Some(w) = me.upgrade() else { return };
-            let created = w.core.store().create_conversation(&[persona]);
+            let created = w.core.store().create_conversation(&personas);
             match created {
                 Ok(c) => w.open(c.id),
                 Err(e) => eprintln!("could not create a conversation: {e}"),
@@ -268,7 +268,7 @@ impl Window {
         }
         // Dropping the previous view ends its session (a reply in progress is cut off, keeping what was heard).
         self.current.borrow_mut().take();
-        let (me, me2) = (Rc::downgrade(self), Rc::downgrade(self));
+        let (me, me2, me3) = (Rc::downgrade(self), Rc::downgrade(self), Rc::downgrade(self));
         let view = CallView::new(
             self.core.clone(),
             id,
@@ -282,6 +282,11 @@ impl Window {
                     w.end_call();
                 }
             },
+            move || {
+                if let Some(w) = me3.upgrade() {
+                    w.add_person();
+                }
+            },
         );
         self.content_view.set_content(Some(&view.root));
         self.menu_button.set_sensitive(true);
@@ -290,6 +295,26 @@ impl Window {
         self.drawer.set_show_sidebar(false);
         // No text field focused, so Space talks right away.
         GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
+    }
+
+    /// Adds a persona to the running call: it takes part from my next message.
+    fn add_person(self: &Rc<Self>) {
+        let Some((id, _)) = self.current.borrow().as_ref().map(|(id, v)| (*id, v.clone())) else { return };
+        let exclude = self.core.store().conversation(id).map(|c| c.participants).unwrap_or_default();
+        let me = Rc::downgrade(self);
+        persona_editor::add_one(&self.window, self.core.clone(), exclude, move |persona| {
+            let Some(w) = me.upgrade() else { return };
+            let added = w.core.store().add_participant(id, persona).and_then(|_| w.core.store().persona(persona));
+            match added {
+                Ok(p) => {
+                    if let Some((_, v)) = w.current.borrow().as_ref() {
+                        v.add_persona(&p);
+                    }
+                    w.refresh_list();
+                }
+                Err(e) => eprintln!("could not add the persona: {e}"),
+            }
+        });
     }
 
     /// Hangs up: stops the persona if it is talking; the conversation stays saved and can be rejoined.
