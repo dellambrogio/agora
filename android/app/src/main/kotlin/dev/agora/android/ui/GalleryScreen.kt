@@ -29,6 +29,7 @@ fun GalleryScreen(model: AppModel) {
         ListItem(
           headlineContent = { Text(g.name) },
           supportingContent = { Text(g.description) },
+          leadingContent = { Avatar(g.name, 48.dp, picture = g.avatar) },
           trailingContent = {
             Row(verticalAlignment = Alignment.CenterVertically) {
               IconButton(

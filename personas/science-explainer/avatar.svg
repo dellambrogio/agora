@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- Drawn by tools/draw-avatars.py -->
+  <defs><clipPath id="c"><circle cx="128" cy="128" r="128"/></clipPath></defs>
+  <g clip-path="url(#c)">
+  <rect width="256" height="256" fill="#00897B"/>
+  <circle cx="80" cy="96" r="24" fill="#ECEFF1"/><circle cx="176" cy="96" r="24" fill="#ECEFF1"/><circle cx="100" cy="64" r="24" fill="#ECEFF1"/><circle cx="156" cy="64" r="24" fill="#ECEFF1"/><circle cx="128" cy="54" r="24" fill="#ECEFF1"/>
+  <path d="M40 256 C40 200 84 178 128 178 C172 178 216 200 216 256 Z" fill="#FAFAFA"/>
+  <path d="M128 182 L108 256 L100 256 L96 190 Z M128 182 L148 256 L156 256 L160 190 Z" fill="#CFD8DC"/><path d="M118 180 L128 200 L138 180 Z" fill="#90CAF9"/>
+  <rect x="113" y="148" width="30" height="38" rx="10" fill="#DDBFAB"/>
+  <circle cx="82" cy="118" r="11" fill="#F6D5BE"/><circle cx="174" cy="118" r="11" fill="#F6D5BE"/>
+  <ellipse cx="128" cy="112" rx="47" ry="55" fill="#F6D5BE"/>
+  <circle cx="110" cy="116" r="5.5" fill="#2B1B12"/><circle cx="146" cy="116" r="5.5" fill="#2B1B12"/><circle cx="112" cy="114" r="1.8" fill="#FFFFFF"/><circle cx="148" cy="114" r="1.8" fill="#FFFFFF"/>
+  <path d="M100 102 Q110 96 120 101 M136 101 Q146 96 156 102" stroke="#9E9E9E" stroke-width="4" fill="none" stroke-linecap="round"/>
+  <path d="M128 118 Q124 132 130 134" stroke="#B89F8E" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <path d="M112 140 Q128 160 144 140 Z" fill="#7A2E1E"/><path d="M116 141 L140 141 L138 145 L118 145 Z" fill="#FFFFFF"/>
+  </g>
+</svg>

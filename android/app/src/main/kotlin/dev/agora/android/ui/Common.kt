@@ -1,6 +1,11 @@
 package dev.agora.android.ui
 
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
@@ -47,13 +52,22 @@ private val palette =
     Color(0xFF6C3483),
   )
 
-/** A round avatar with initials; `ring` draws a coloured ring (who is speaking, thinking, listening). */
+/**
+ * A round avatar: the persona's picture (PNG bytes) if it has one, else initials on a colour; `ring` draws a coloured
+ * ring (who is speaking, thinking, listening).
+ */
 @Composable
-fun Avatar(name: String, size: Dp, ring: Color? = null) {
-  val initials = name.split(" ").filter { it.isNotEmpty() }.take(2).joinToString("") { it.take(1).uppercase() }
-  val color = palette[(name.hashCode() and 0x7fffffff) % palette.size]
+fun Avatar(name: String, size: Dp, ring: Color? = null, picture: ByteArray? = null) {
+  val bitmap =
+    remember(picture) { picture?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() } }
   var m = Modifier.size(size)
   if (ring != null) m = m.border(4.dp, ring, CircleShape)
+  if (bitmap != null) {
+    Image(bitmap, name, m.clip(CircleShape), contentScale = ContentScale.Crop)
+    return
+  }
+  val initials = name.split(" ").filter { it.isNotEmpty() }.take(2).joinToString("") { it.take(1).uppercase() }
+  val color = palette[(name.hashCode() and 0x7fffffff) % palette.size]
   Box(m.clip(CircleShape).background(color), contentAlignment = Alignment.Center) {
     Text(initials, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = (size.value / 2.6).sp)
   }

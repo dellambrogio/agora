@@ -22,7 +22,7 @@ pub enum StoreError {
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 /// Schema versions, applied in order; the index + 1 is stored in `PRAGMA user_version`.
-const MIGRATIONS: &[&str] = &[include_str!("store/001_init.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("store/001_init.sql"), include_str!("store/002_avatars.sql")];
 
 pub struct Store {
     db: Connection,
@@ -112,6 +112,26 @@ impl Store {
         let mut st = self.db.prepare(&format!("{PERSONA_SELECT} ORDER BY name COLLATE NOCASE"))?;
         let rows = st.query_map([], persona_row)?;
         rows.map(|r| r?).collect()
+    }
+
+    /// A persona's picture (PNG, see `avatar`), if it has one.
+    pub fn avatar(&self, id: PersonaId) -> Result<Option<Vec<u8>>> {
+        let found: Option<Option<Vec<u8>>> =
+            self.db.query_row("SELECT avatar FROM personas WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        found.ok_or(StoreError::NotFound)
+    }
+
+    /// Every persona's picture, by persona.
+    pub fn avatars(&self) -> Result<std::collections::HashMap<PersonaId, Vec<u8>>> {
+        let mut st = self.db.prepare("SELECT id, avatar FROM personas WHERE avatar IS NOT NULL")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Sets (a PNG) or removes (`None`) a persona's picture.
+    pub fn set_avatar(&self, id: PersonaId, png: Option<&[u8]>) -> Result<()> {
+        let n = self.db.execute("UPDATE personas SET avatar = ?2 WHERE id = ?1", params![id, png])?;
+        if n == 0 { Err(StoreError::NotFound) } else { Ok(()) }
     }
 
     // --- conversations ---

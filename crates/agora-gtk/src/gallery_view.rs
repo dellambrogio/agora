@@ -23,6 +23,7 @@ pub fn show(parent: &adw::ApplicationWindow, core: Rc<Core>, on_added: impl Fn()
             .subtitle(glib::markup_escape_text(&entry.description))
             .subtitle_lines(2)
             .build();
+        row.add_prefix(&crate::avatars::avatar(&entry.name, Some(&entry.avatar()), 40));
         let listen = gtk::Button::builder()
             .icon_name("media-playback-start-symbolic")
             .tooltip_text("Listen")

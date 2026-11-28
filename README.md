@@ -26,6 +26,7 @@ Screenshots from made-up demo data; `just update-doc` takes them again.
 
 - Personas with a name, system prompt, voice (28 English Kokoro voices), Claude model (Sonnet 5.5 or Opus 5.5) and
   topic words that help speech recognition.
+- Pictures: each gallery persona has a drawn face, and any persona can have your own picture (PNG, JPEG or WebP).
 - A persona gallery with 14 ready-made personas (ML expert, mobile developer, software architect, therapist, product
   manager, security reviewer, language tutor, devil's advocate, interviewer, writing coach, startup advisor, science
   explainer, and a progressive and a conservative voice for political debates): listen to each voice, add with one

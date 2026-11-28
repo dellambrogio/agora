@@ -21,8 +21,8 @@ struct Tile {
 }
 
 impl Tile {
-    fn new(name: &str, subtitle: &str) -> Self {
-        let avatar = adw::Avatar::builder().text(name).show_initials(true).size(112).build();
+    fn new(name: &str, subtitle: &str, picture: Option<&[u8]>) -> Self {
+        let avatar = crate::avatars::avatar(name, picture, 112);
         let title = gtk::Label::builder().label(name).css_classes(["title-3"]).build();
         let sub = gtk::Label::builder().label(subtitle).css_classes(["caption", "dim-label"]).build();
         let status = gtk::Label::builder().css_classes(["caption"]).height_request(18).build();
@@ -121,8 +121,10 @@ impl CallView {
             .valign(gtk::Align::Center)
             .vexpand(true)
             .build();
-        let me_tile = Tile::new("You", "push to talk");
-        let tiles: Vec<(PersonaId, Tile)> = call.iter().map(|p| (p.id, Tile::new(&p.name, p.model.label()))).collect();
+        let me_tile = Tile::new("You", "push to talk", None);
+        let pictures = core.store().avatars().unwrap_or_default();
+        let tiles: Vec<(PersonaId, Tile)> =
+            call.iter().map(|p| (p.id, Tile::new(&p.name, p.model.label(), pictures.get(&p.id).map(Vec::as_slice)))).collect();
         for (_, t) in &tiles {
             tile_box.append(&t.root);
         }
@@ -477,7 +479,8 @@ impl CallView {
     /// Adds a tile for a persona that joined the call.
     pub fn add_persona(&self, p: &Persona) {
         self.names.borrow_mut().insert(p.id, p.name.clone());
-        let tile = Tile::new(&p.name, p.model.label());
+        let picture = self.core.store().avatar(p.id).ok().flatten();
+        let tile = Tile::new(&p.name, p.model.label(), picture.as_deref());
         // Before my tile, which stays last.
         let mine = self.me_tile.root.parent().and_downcast::<gtk::FlowBoxChild>().map_or(-1, |c| c.index());
         self.tile_box.insert(&tile.root, mine);

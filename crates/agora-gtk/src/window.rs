@@ -208,14 +208,14 @@ impl Window {
         while let Some(row) = self.list.row_at_index(0) {
             self.list.remove(&row);
         }
-        let (convs, names) = {
+        let (convs, names, pictures) = {
             let store = self.core.store();
             let convs = store.conversations().unwrap_or_default();
             let names: Vec<String> = convs
                 .iter()
                 .map(|c| c.participants.iter().filter_map(|p| store.persona(*p).ok()).map(|p| p.name).collect::<Vec<_>>().join(", "))
                 .collect();
-            (convs, names)
+            (convs, names, store.avatars().unwrap_or_default())
         };
         let current = self.current.borrow().as_ref().map(|(id, _)| *id);
         *self.ids.borrow_mut() = convs.iter().map(|c| c.id).collect();
@@ -226,7 +226,9 @@ impl Window {
                 .subtitle(glib::markup_escape_text(title))
                 .activatable(true)
                 .build();
-            row.add_prefix(&adw::Avatar::builder().text(&name).show_initials(true).size(32).build());
+            // A chat shows its first persona's picture.
+            let picture = c.participants.first().and_then(|p| pictures.get(p)).map(Vec::as_slice);
+            row.add_prefix(&crate::avatars::avatar(&name, picture, 32));
             self.list.append(&row);
             if Some(c.id) == current {
                 self.list.select_row(Some(&row));

@@ -1,6 +1,11 @@
 package dev.agora.android.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -52,11 +57,31 @@ fun EditorScreen(model: AppModel, personaId: Long?) {
   var prompt by remember { mutableStateOf(existing?.systemPrompt ?: "") }
   var error by remember { mutableStateOf<String?>(null) }
   var confirmDelete by remember { mutableStateOf(false) }
+  // The picture shown, and whether it changed (saved with the persona).
+  var picture by remember { mutableStateOf(existing?.avatar) }
+  var pictureChanged by remember { mutableStateOf(false) }
+  val context = LocalContext.current
+  val pick =
+    rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+      if (uri != null) {
+        model.io({ error = it }) {
+          val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@io
+          val png = model.agora.avatarFromImage(bytes)
+          model.post {
+            picture = png
+            pictureChanged = true
+          }
+        }
+      }
+    }
 
   fun save() {
     val fields = PersonaFields(name, prompt, speaker, llm, topics)
     try {
-      if (existing == null) model.agora.createPersona(fields) else model.agora.updatePersona(existing.id, fields)
+      val id =
+        if (existing == null) model.agora.createPersona(fields)
+        else existing.id.also { model.agora.updatePersona(it, fields) }
+      if (pictureChanged) model.agora.setAvatar(id, picture)
       model.refresh()
       model.back()
     } catch (e: AgoraException) {
@@ -74,6 +99,26 @@ fun EditorScreen(model: AppModel, personaId: Long?) {
     }
   ) { pad ->
     Column(Modifier.fillMaxSize().padding(pad).padding(16.dp).verticalScroll(rememberScrollState())) {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Avatar(name.ifBlank { "?" }, 72.dp, picture = picture)
+        Spacer(Modifier.width(16.dp))
+        OutlinedButton(
+          onClick = { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+        ) {
+          Text("Choose picture")
+        }
+        if (picture != null) {
+          TextButton(
+            onClick = {
+              picture = null
+              pictureChanged = true
+            }
+          ) {
+            Text("Remove")
+          }
+        }
+      }
+      Spacer(Modifier.height(12.dp))
       OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), label = { Text("Name") }, singleLine = true)
       Spacer(Modifier.height(12.dp))
       Row(verticalAlignment = Alignment.CenterVertically) {

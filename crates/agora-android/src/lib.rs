@@ -83,10 +83,12 @@ pub struct PersonaInfo {
     pub model: String,
     pub model_label: String,
     pub topic_words: String,
+    /// Picture (PNG), or None for initials.
+    pub avatar: Option<Vec<u8>>,
 }
 
-impl From<&Persona> for PersonaInfo {
-    fn from(p: &Persona) -> Self {
+impl PersonaInfo {
+    fn new(p: &Persona, avatar: Option<Vec<u8>>) -> Self {
         Self {
             id: p.id,
             name: p.name.clone(),
@@ -95,6 +97,7 @@ impl From<&Persona> for PersonaInfo {
             model: p.model.api_id().into(),
             model_label: p.model.label().into(),
             topic_words: p.topic_words.clone(),
+            avatar,
         }
     }
 }
@@ -139,6 +142,8 @@ pub struct GalleryItem {
     pub description: String,
     pub speaker: i32,
     pub added: bool,
+    /// The face (PNG).
+    pub avatar: Vec<u8>,
 }
 
 #[derive(uniffi::Record)]
@@ -149,6 +154,8 @@ pub struct CallSummary {
     pub names: String,
     pub participants: Vec<i64>,
     pub updated_at: i64,
+    /// The first persona's picture (PNG), if any.
+    pub avatar: Option<Vec<u8>>,
 }
 
 #[derive(uniffi::Record)]
@@ -257,6 +264,7 @@ impl Agora {
         let paths = Paths::new(data_dir);
         std::fs::create_dir_all(paths.models()).map_err(fail)?;
         let store = Store::open(&paths.database()).map_err(fail)?;
+        let _ = agora_core::gallery::fill_missing_avatars(&store); // gallery faces for personas without one (once)
         let secrets: Arc<dyn SecretStore> = Arc::new(VaultStore(vault));
         let engines = Arc::new(Engines::new(paths.clone()));
         let audio_out = Arc::new(CpalOutput::new());
@@ -291,7 +299,17 @@ impl Agora {
     // personas
 
     pub fn personas(&self) -> Vec<PersonaInfo> {
-        self.store().personas().unwrap_or_default().iter().map(PersonaInfo::from).collect()
+        let store = self.store();
+        let mut pictures = store.avatars().unwrap_or_default();
+        store.personas().unwrap_or_default().iter().map(|p| PersonaInfo::new(p, pictures.remove(&p.id))).collect()
+    }
+    /// Turns a picked picture (PNG, JPEG, WebP) into an avatar (square PNG), to show and then save.
+    pub fn avatar_from_image(&self, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        agora_core::avatar::from_image(&bytes).map_err(fail)
+    }
+    /// Sets (an avatar from `avatar_from_image`) or removes a persona's picture.
+    pub fn set_avatar(&self, id: i64, png: Option<Vec<u8>>) -> Result<()> {
+        self.store().set_avatar(id, png.as_deref()).map_err(fail)
     }
     pub fn create_persona(&self, fields: PersonaFields) -> Result<i64> {
         self.store().create_persona(&fields.draft()).map(|p| p.id).map_err(fail)
@@ -332,6 +350,7 @@ impl Agora {
                 description: g.description.clone(),
                 speaker: g.draft.voice.speaker,
                 added: g.is_added(&mine),
+                avatar: g.avatar(),
             })
             .collect()
     }
@@ -344,11 +363,13 @@ impl Agora {
 
     pub fn calls(&self) -> Vec<CallSummary> {
         let store = self.store();
+        let pictures = store.avatars().unwrap_or_default();
         store
             .conversations()
             .unwrap_or_default()
             .into_iter()
             .map(|c| CallSummary {
+                avatar: c.participants.first().and_then(|p| pictures.get(p)).cloned(),
                 names: c.participants.iter().filter_map(|p| store.persona(*p).ok()).map(|p| p.name).collect::<Vec<_>>().join(", "),
                 id: c.id,
                 title: c.title,
@@ -372,7 +393,8 @@ impl Agora {
     pub fn call_personas(&self, call: i64) -> Vec<PersonaInfo> {
         let store = self.store();
         let Ok(c) = store.conversation(call) else { return Vec::new() };
-        c.participants.iter().filter_map(|p| store.persona(*p).ok()).map(|p| PersonaInfo::from(&p)).collect()
+        let mut pictures = store.avatars().unwrap_or_default();
+        c.participants.iter().filter_map(|p| store.persona(*p).ok()).map(|p| PersonaInfo::new(&p, pictures.remove(&p.id))).collect()
     }
     pub fn messages(&self, call: i64) -> Vec<MessageInfo> {
         let names = self.names();

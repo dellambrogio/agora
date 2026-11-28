@@ -170,16 +170,16 @@ private fun Tiles(call: CallModel) {
           is CallState.Thinking -> if (s.persona == p.id) Thinking else null
           else -> null
         }
-      Tile(p.name, ring)
+      Tile(p.name, ring, p.avatar)
     }
     item { Tile("You", if (call.state == CallState.Recording) Listening else null) }
   }
 }
 
 @Composable
-private fun Tile(name: String, ring: Color?) {
+private fun Tile(name: String, ring: Color?, picture: ByteArray? = null) {
   Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(84.dp)) {
-    Avatar(name, 64.dp, ring)
+    Avatar(name, 64.dp, ring, picture)
     Spacer(Modifier.height(6.dp))
     Text(name, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
   }

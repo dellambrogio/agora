@@ -23,6 +23,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.agora.android.AppModel
@@ -84,8 +85,11 @@ fun PickerScreen(model: AppModel, addToCall: Boolean) {
             headlineContent = { Text(p.name) },
             supportingContent = { Text(p.modelLabel) },
             leadingContent = {
-              if (max == 1) RadioButton(p.id in picked, { toggle(p.id) })
-              else Checkbox(p.id in picked, { toggle(p.id) })
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                if (max == 1) RadioButton(p.id in picked, { toggle(p.id) })
+                else Checkbox(p.id in picked, { toggle(p.id) })
+                Avatar(p.name, 40.dp, picture = p.avatar)
+              }
             },
             trailingContent = {
               IconButton(onClick = { model.go(Screen.Editor(p.id)) }) { Icon(Icons.Default.Edit, "Edit") }

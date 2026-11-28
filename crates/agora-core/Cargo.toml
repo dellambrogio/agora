@@ -10,8 +10,12 @@ cpal = "0.18.2"
 directories = "6.0.0"
 futures-util = "0.3.34"
 hex = "0.4.3"
+# Turns a picture the user picks (PNG, JPEG, WebP) into a square avatar.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 regex = "1.13.2"
 reqwest = { version = "0.13", features = ["stream", "json"] }
+# Draws the gallery avatars (SVG) into PNGs; no text or embedded images needed.
+resvg = { version = "0.50.0", default-features = false }
 rubato = "5.1.0"
 
 rusqlite = { version = "0.37", features = ["bundled"] }

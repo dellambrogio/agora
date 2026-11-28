@@ -13,6 +13,9 @@ use crate::app::Core;
 /// Refills the persona list (set once the list closure exists).
 type Refresh = Rc<dyn Fn()>;
 
+/// A picture change made in the editor, applied on save: `Some(Some(png))` set, `Some(None)` removed.
+type Picture = Rc<std::cell::RefCell<Option<Option<Vec<u8>>>>>;
+
 /// New call: tick 1–4 personas and start. Each row can be edited; "New persona" opens the editor.
 pub fn choose(parent: &adw::ApplicationWindow, core: Rc<Core>, on_chosen: impl Fn(Vec<PersonaId>) + 'static) {
     picker(parent, core, "New chat", "Start chat", 4, Vec::new(), Rc::new(on_chosen));
@@ -65,6 +68,7 @@ fn picker(
                 list.remove(&row);
             }
             let personas: Vec<_> = core.store().personas().unwrap_or_default().into_iter().filter(|p| !exclude.contains(&p.id)).collect();
+            let pictures = core.store().avatars().unwrap_or_default();
             picked.borrow_mut().retain(|id| personas.iter().any(|p| p.id == *id));
             start.set_sensitive(!picked.borrow().is_empty());
             if personas.is_empty() {
@@ -86,6 +90,7 @@ fn picker(
                     .activatable_widget(&check)
                     .build();
                 row.add_prefix(&check);
+                row.add_prefix(&crate::avatars::avatar(&p.name, pictures.get(&p.id).map(Vec::as_slice), 36));
                 let edit = gtk::Button::builder().icon_name("document-edit-symbolic").tooltip_text("Edit").valign(gtk::Align::Center).css_classes(["flat"]).build();
                 row.add_suffix(&edit);
                 let (picked, start, id) = (picked.clone(), start.clone(), p.id);
@@ -171,7 +176,52 @@ pub fn edit_persona(parent: &adw::ApplicationWindow, core: Rc<Core>, persona: Op
     model.set_selected(LlmModel::ALL.iter().position(|m| *m == p.model).unwrap_or(0) as u32);
     let topics = adw::EntryRow::builder().title("Topic words (help speech recognition, e.g. LoRA, PyTorch)").text(&p.topic_words).build();
 
+    // Picture: chosen or removed here, stored on save.
+    let picture: Picture = Rc::default();
+    let shown = if p.id == 0 { None } else { core.store().avatar(p.id).ok().flatten() };
+    let face = crate::avatars::avatar(&p.name, shown.as_deref(), 56);
+    let picture_row = adw::ActionRow::builder().title("Picture").subtitle("PNG, JPEG or WebP; the centre square is used").build();
+    picture_row.add_prefix(&face);
+    let choose = gtk::Button::builder().label("Choose…").valign(gtk::Align::Center).build();
+    let remove = gtk::Button::builder().label("Remove").valign(gtk::Align::Center).css_classes(["flat"]).sensitive(shown.is_some()).build();
+    picture_row.add_suffix(&choose);
+    picture_row.add_suffix(&remove);
+    {
+        let (pic, face2, remove2) = (picture.clone(), face.clone(), remove.clone());
+        remove.connect_clicked(move |_| {
+            *pic.borrow_mut() = Some(None);
+            crate::avatars::set(&face2, None);
+            remove2.set_sensitive(false);
+        });
+        let (pic, face2, remove2, parent2, name2) = (picture.clone(), face.clone(), remove.clone(), parent.clone(), name.clone());
+        name.connect_changed(move |e| face.set_text(Some(e.text().as_str())));
+        choose.connect_clicked(move |_| {
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("Pictures"));
+            for t in ["image/png", "image/jpeg", "image/webp"] {
+                filter.add_mime_type(t);
+            }
+            let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+            filters.append(&filter);
+            let dialog = gtk::FileDialog::builder().title("Choose a picture").filters(&filters).default_filter(&filter).build();
+            let (pic, face, remove, name) = (pic.clone(), face2.clone(), remove2.clone(), name2.clone());
+            dialog.open(Some(&parent2), gtk::gio::Cancellable::NONE, move |file| {
+                let Ok(file) = file else { return };
+                let bytes = file.load_bytes(gtk::gio::Cancellable::NONE).map(|(b, _)| b.to_vec());
+                match bytes.map_err(|e| e.to_string()).and_then(|b| agora_core::avatar::from_image(&b).map_err(|e| e.to_string())) {
+                    Ok(png) => {
+                        crate::avatars::set(&face, Some(&png));
+                        *pic.borrow_mut() = Some(Some(png));
+                        remove.set_sensitive(true);
+                    }
+                    Err(e) => name.set_tooltip_text(Some(&e)),
+                }
+            });
+        });
+    }
+
     let basics = adw::PreferencesGroup::new();
+    basics.add(&picture_row);
     basics.add(&name);
     basics.add(&voice);
     basics.add(&model);
@@ -237,10 +287,10 @@ pub fn edit_persona(parent: &adw::ApplicationWindow, core: Rc<Core>, persona: Op
             });
             confirm.present(Some(&parent_win));
         });
-        finish(parent, core, dialog, p, name, voice, model, topics, prompt_buf, save, cancel, preview, on_saved_rc);
+        finish(parent, core, dialog, p, name, voice, model, topics, prompt_buf, save, cancel, preview, picture, on_saved_rc);
     } else {
         let dialog = adw::Dialog::builder().title("New persona").content_width(560).content_height(680).child(&view).build();
-        finish(parent, core, dialog, p, name, voice, model, topics, prompt_buf, save, cancel, preview, Rc::new(on_saved));
+        finish(parent, core, dialog, p, name, voice, model, topics, prompt_buf, save, cancel, preview, picture, Rc::new(on_saved));
     }
 }
 
@@ -258,6 +308,7 @@ fn finish(
     save: gtk::Button,
     cancel: gtk::Button,
     preview: gtk::Button,
+    picture: Picture,
     on_saved: Rc<dyn Fn()>,
 ) {
     let voices = kokoro_voices();
@@ -281,7 +332,13 @@ fn finish(
     let (d, c, dl) = (draft.clone(), core.clone(), dialog.clone());
     save.connect_clicked(move |_| {
         let draft = d();
-        let result = if p.id == 0 { c.store().create_persona(&draft).map(|_| ()) } else { c.store().update_persona(p.id, &draft).map(|_| ()) };
+        let store = c.store();
+        let saved = if p.id == 0 { store.create_persona(&draft) } else { store.update_persona(p.id, &draft) };
+        let result = saved.and_then(|s| match picture.borrow().as_ref() {
+            Some(change) => store.set_avatar(s.id, change.as_deref()),
+            None => Ok(()),
+        });
+        drop(store);
         match result {
             Ok(()) => {
                 dl.close();

@@ -3,6 +3,7 @@
 pub mod address;
 pub mod assets;
 pub mod audio;
+pub mod avatar;
 pub mod factory;
 pub mod gallery;
 #[cfg(any(test, feature = "fakes"))]

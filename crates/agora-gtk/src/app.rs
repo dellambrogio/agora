@@ -25,6 +25,10 @@ impl Core {
         let paths = Paths::default_for_user().ok_or("no home folder found")?;
         std::fs::create_dir_all(paths.models()).map_err(|e| format!("cannot create {}: {e}", paths.root.display()))?;
         let store = Store::open(&paths.database()).map_err(|e| e.to_string())?;
+        // Gallery faces for personas that had none (once).
+        if let Err(e) = agora_core::gallery::fill_missing_avatars(&store) {
+            eprintln!("could not add the gallery faces: {e}");
+        }
         let secrets: Arc<dyn SecretStore> = match KeyringStore::new() {
             Ok(k) => Arc::new(k),
             Err(e) => {

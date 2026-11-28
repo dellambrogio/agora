@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- Drawn by tools/draw-avatars.py -->
+  <defs><clipPath id="c"><circle cx="128" cy="128" r="128"/></clipPath></defs>
+  <g clip-path="url(#c)">
+  <rect width="256" height="256" fill="#C62828"/>
+  <path d="M40 256 C40 200 84 178 128 178 C172 178 216 200 216 256 Z" fill="#263238"/>
+  <rect x="113" y="148" width="30" height="38" rx="10" fill="#D0A67C"/>
+  <circle cx="82" cy="118" r="11" fill="#E8B98A"/><circle cx="174" cy="118" r="11" fill="#E8B98A"/>
+  <ellipse cx="128" cy="112" rx="47" ry="55" fill="#E8B98A"/>
+  <path d="M116 156 C118 170 138 170 140 156 C134 160 122 160 116 156 Z" fill="#4A2C1A"/>
+  <path d="M80 102 L84 70 L96 80 L100 52 L114 70 L124 44 L134 68 L148 48 L154 74 L168 60 L170 84 L178 80 L176 102 C160 84 96 84 80 102 Z" fill="#4A2C1A"/>
+  <circle cx="110" cy="116" r="5.5" fill="#2B1B12"/><circle cx="146" cy="116" r="5.5" fill="#2B1B12"/><circle cx="112" cy="114" r="1.8" fill="#FFFFFF"/><circle cx="148" cy="114" r="1.8" fill="#FFFFFF"/>
+  <path d="M100 102 Q110 96 120 101 M136 96 Q146 90 156 97" stroke="#3B2314" stroke-width="4" fill="none" stroke-linecap="round"/>
+  <path d="M128 118 Q124 132 130 134" stroke="#AE8A67" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <path d="M114 146 Q132 148 144 138" stroke="#5A2E1A" stroke-width="4" fill="none" stroke-linecap="round"/>
+  </g>
+</svg>

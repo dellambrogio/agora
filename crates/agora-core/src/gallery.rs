@@ -4,27 +4,28 @@
 
 use std::sync::OnceLock;
 
+use crate::avatar;
 use crate::model::{LlmModel, Persona, PersonaDraft, VoiceRef};
 use crate::prompts::unwrap_paragraphs;
 use crate::store::{Result, Store};
 use crate::tts::kokoro_speaker;
 
-/// The gallery's persona files, in display order.
-const GALLERY: [(&str, &str); 14] = [
-    ("ml-expert", include_str!("../../../personas/ml-expert/persona.md")),
-    ("mobile-developer", include_str!("../../../personas/mobile-developer/persona.md")),
-    ("software-architect", include_str!("../../../personas/software-architect/persona.md")),
-    ("therapist", include_str!("../../../personas/therapist/persona.md")),
-    ("product-manager", include_str!("../../../personas/product-manager/persona.md")),
-    ("security-reviewer", include_str!("../../../personas/security-reviewer/persona.md")),
-    ("language-tutor", include_str!("../../../personas/language-tutor/persona.md")),
-    ("devils-advocate", include_str!("../../../personas/devils-advocate/persona.md")),
-    ("interviewer", include_str!("../../../personas/interviewer/persona.md")),
-    ("writing-coach", include_str!("../../../personas/writing-coach/persona.md")),
-    ("startup-advisor", include_str!("../../../personas/startup-advisor/persona.md")),
-    ("science-explainer", include_str!("../../../personas/science-explainer/persona.md")),
-    ("progressive", include_str!("../../../personas/progressive/persona.md")),
-    ("conservative", include_str!("../../../personas/conservative/persona.md")),
+/// The gallery: (folder, persona.md, avatar.svg), in display order.
+const GALLERY: [(&str, &str, &str); 14] = [
+    ("ml-expert", include_str!("../../../personas/ml-expert/persona.md"), include_str!("../../../personas/ml-expert/avatar.svg")),
+    ("mobile-developer", include_str!("../../../personas/mobile-developer/persona.md"), include_str!("../../../personas/mobile-developer/avatar.svg")),
+    ("software-architect", include_str!("../../../personas/software-architect/persona.md"), include_str!("../../../personas/software-architect/avatar.svg")),
+    ("therapist", include_str!("../../../personas/therapist/persona.md"), include_str!("../../../personas/therapist/avatar.svg")),
+    ("product-manager", include_str!("../../../personas/product-manager/persona.md"), include_str!("../../../personas/product-manager/avatar.svg")),
+    ("security-reviewer", include_str!("../../../personas/security-reviewer/persona.md"), include_str!("../../../personas/security-reviewer/avatar.svg")),
+    ("language-tutor", include_str!("../../../personas/language-tutor/persona.md"), include_str!("../../../personas/language-tutor/avatar.svg")),
+    ("devils-advocate", include_str!("../../../personas/devils-advocate/persona.md"), include_str!("../../../personas/devils-advocate/avatar.svg")),
+    ("interviewer", include_str!("../../../personas/interviewer/persona.md"), include_str!("../../../personas/interviewer/avatar.svg")),
+    ("writing-coach", include_str!("../../../personas/writing-coach/persona.md"), include_str!("../../../personas/writing-coach/avatar.svg")),
+    ("startup-advisor", include_str!("../../../personas/startup-advisor/persona.md"), include_str!("../../../personas/startup-advisor/avatar.svg")),
+    ("science-explainer", include_str!("../../../personas/science-explainer/persona.md"), include_str!("../../../personas/science-explainer/avatar.svg")),
+    ("progressive", include_str!("../../../personas/progressive/persona.md"), include_str!("../../../personas/progressive/avatar.svg")),
+    ("conservative", include_str!("../../../personas/conservative/persona.md"), include_str!("../../../personas/conservative/avatar.svg")),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +33,8 @@ pub struct GalleryPersona {
     pub name: String,
     pub description: String,
     pub draft: PersonaDraft,
+    /// The face (SVG), drawn by tools/draw-avatars.py.
+    pub avatar_svg: &'static str,
 }
 
 /// Parses one `persona.md`: a `---` header of `key: value` lines, then the prompt. Anything missing, unknown or
@@ -73,13 +76,19 @@ fn parse(file: &str, text: &str) -> std::result::Result<GalleryPersona, String> 
         },
         name,
         description,
+        avatar_svg: "",
     })
 }
 
 /// The built-in gallery, in display order.
 pub fn gallery() -> &'static [GalleryPersona] {
     static LOADED: OnceLock<Vec<GalleryPersona>> = OnceLock::new();
-    LOADED.get_or_init(|| GALLERY.iter().map(|(dir, text)| parse(dir, text).expect("built-in persona gallery is valid")).collect())
+    LOADED.get_or_init(|| {
+        GALLERY
+            .iter()
+            .map(|(dir, text, svg)| GalleryPersona { avatar_svg: svg, ..parse(dir, text).expect("built-in persona gallery is valid") })
+            .collect()
+    })
 }
 
 impl GalleryPersona {
@@ -88,10 +97,39 @@ impl GalleryPersona {
         personas.iter().any(|p| p.name.trim().eq_ignore_ascii_case(&self.name))
     }
 
-    /// Copies this entry into the user's personas.
-    pub fn add_to(&self, store: &Store) -> Result<Persona> {
-        store.create_persona(&self.draft)
+    /// The face as a PNG avatar.
+    pub fn avatar(&self) -> Vec<u8> {
+        static PNGS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+        let pngs = PNGS.get_or_init(|| gallery().iter().map(|g| avatar::from_svg(g.avatar_svg).expect("gallery face draws")).collect());
+        let i = gallery().iter().position(|g| g.name == self.name).expect("a gallery entry");
+        pngs[i].clone()
     }
+
+    /// Copies this entry, with its face, into the user's personas.
+    pub fn add_to(&self, store: &Store) -> Result<Persona> {
+        let p = store.create_persona(&self.draft)?;
+        store.set_avatar(p.id, Some(&self.avatar()))?;
+        Ok(p)
+    }
+}
+
+/// Once per database: gives personas without a picture the gallery face of the same name (personas added before
+/// the gallery had faces, or written by hand with a gallery name). A picture removed later is not put back.
+pub fn fill_missing_avatars(store: &Store) -> Result<()> {
+    const DONE: &str = "gallery_avatars_filled";
+    if store.setting(DONE)?.is_some() {
+        return Ok(());
+    }
+    let with_picture = store.avatars()?;
+    for p in store.personas()? {
+        if with_picture.contains_key(&p.id) {
+            continue;
+        }
+        if let Some(g) = gallery().iter().find(|g| g.name.eq_ignore_ascii_case(p.name.trim())) {
+            store.set_avatar(p.id, Some(&g.avatar()))?;
+        }
+    }
+    store.set_setting(DONE, "true")
 }
 
 #[cfg(test)]
@@ -141,9 +179,30 @@ mod tests {
             .filter_map(|e| e.ok().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()))
             .collect();
         folders.sort();
-        let mut listed: Vec<String> = GALLERY.iter().map(|(d, _)| d.to_string()).collect();
+        let mut listed: Vec<String> = GALLERY.iter().map(|(d, _, _)| d.to_string()).collect();
         listed.sort();
         assert_eq!(folders, listed);
+    }
+
+    #[test]
+    fn every_face_draws() {
+        for g in gallery() {
+            let png = g.avatar();
+            assert!(png.starts_with(b"\x89PNG") && png.len() > 2000, "{}", g.name);
+        }
+    }
+
+    #[test]
+    fn missing_faces_are_filled_once_by_name() {
+        let store = Store::in_memory(|| -14_182_940_000).unwrap();
+        let mine = store.create_persona(&PersonaDraft { name: "software ARCHITECT".into(), ..Default::default() }).unwrap();
+        let other = store.create_persona(&PersonaDraft { name: "My cat".into(), ..Default::default() }).unwrap();
+        fill_missing_avatars(&store).unwrap();
+        assert!(store.avatar(mine.id).unwrap().is_some());
+        assert!(store.avatar(other.id).unwrap().is_none());
+        store.set_avatar(mine.id, None).unwrap(); // I removed it on purpose
+        fill_missing_avatars(&store).unwrap();
+        assert!(store.avatar(mine.id).unwrap().is_none(), "not put back");
     }
 
     #[test]
@@ -154,6 +213,7 @@ mod tests {
         let p = ml.add_to(&store).unwrap();
         assert_eq!((p.name.as_str(), p.voice.speaker), (ml.name.as_str(), ml.draft.voice.speaker));
         assert_eq!(p.system_prompt, ml.draft.system_prompt);
+        assert_eq!(store.avatar(p.id).unwrap(), Some(ml.avatar()), "with its face");
         assert!(ml.is_added(&store.personas().unwrap()));
         assert!(!gallery()[1].is_added(&store.personas().unwrap()));
     }

@@ -86,7 +86,7 @@ fun HomeScreen(model: AppModel) {
           ListItem(
             headlineContent = { Text(c.names.ifEmpty { "(no persona)" }) },
             supportingContent = { Text(c.title.ifEmpty { "New conversation" }, maxLines = 1) },
-            leadingContent = { Avatar(c.names, 44.dp) },
+            leadingContent = { Avatar(c.names, 44.dp, picture = c.avatar) },
             modifier =
               Modifier.fillMaxWidth()
                 .combinedClickable(onClick = { model.openCall(c.id) }, onLongClick = { menuFor = c }),
